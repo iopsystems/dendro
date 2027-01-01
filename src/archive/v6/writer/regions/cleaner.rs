@@ -549,7 +549,9 @@ impl LogWriter {
         let at_start: BTreeSet<u64> = r.in_use.values().map(|u| u.seq).collect();
         let r = self.rg_mut();
         r.clean.running = true;
-        r.clean.growth_failed = false;
+        if !r.mutated(Mutation::GrowthFailedNeverReset) {
+            r.clean.growth_failed = false;
+        }
         let mut left = BTreeSet::new();
         let mut victims = 0u64;
         let end = loop {
@@ -719,7 +721,11 @@ impl LogWriter {
         let (mut n, mut bytes) = (0u64, 0u64);
         for (b, len) in self.blobs_in(v) {
             match chunks.last_mut() {
-                Some(c) if n < per_call && bytes + len <= per_bytes => {
+                Some(c)
+                    if n < per_call
+                        && (bytes + len <= per_bytes
+                            || self.rg().mutated(Mutation::MoveChunkIgnoresBytes)) =>
+                {
                     c.push(b);
                     n += 1;
                     bytes += len;
@@ -738,7 +744,9 @@ impl LogWriter {
                     continue;
                 }
             };
-            self.owed()?;
+            if !self.rg().mutated(Mutation::MoveIgnoresOwed) {
+                self.owed()?;
+            }
             if let Err(e) = self.move_read_blobs(&chunk, items) {
                 match self.stop(e) {
                     Stop::Failed(e) => return Err(Stop::Failed(e)),
@@ -779,7 +787,9 @@ impl LogWriter {
         // Step 5: its parts that the newest `Index` names, written again
         // as new parts of their live entries, or stated inline, by the
         // next `Index`'s plan (§R3.1).
-        self.owed()?;
+        if !self.rg().mutated(Mutation::PartsIgnoreOwed) {
+            self.owed()?;
+        }
         let r = self.rg_mut();
         r.clean.step = "parts";
         let n = r.parts.len();
@@ -886,7 +896,9 @@ impl LogWriter {
                     )
                 });
                 for op in ops {
-                    self.owed()?;
+                    if !self.rg().mutated(Mutation::RetriesIgnoreOwed) {
+                        self.owed()?;
+                    }
                     if let Err(e) = self.region_commit(std::slice::from_ref(&op)) {
                         match self.stop(e) {
                             Stop::Failed(e) => return Err(Stop::Failed(e)),
@@ -960,7 +972,14 @@ impl LogWriter {
         }
         let room = (r.region_bytes - HEADER_BLOCK)
             .saturating_sub(r.last_index_len)
-            .saturating_sub(MARKER_LEN + CARRY_SLACK);
+            .saturating_sub(
+                MARKER_LEN
+                    + if r.mutated(Mutation::NoCarrySlack) {
+                        0
+                    } else {
+                        CARRY_SLACK
+                    },
+            );
         limit.min(room)
     }
 
@@ -971,6 +990,9 @@ impl LogWriter {
     /// sizes are returned, in the order of `names`, for step 4's batches.
     fn check_carries_fit(&self, v: u64, names: &[(u32, String, i64)]) -> Result<Vec<u64>> {
         for (s, st, through) in self.streams_in(v) {
+            if self.rg().mutated(Mutation::FitCheckSkipsStreams) {
+                break;
+            }
             self.check_commit_room(self.stream_need(s, st, through))?;
         }
         let needs = if self.rg().mutated(Mutation::CallerRowsReadPerName) {
@@ -988,6 +1010,9 @@ impl LogWriter {
             needs
         };
         for &n in &needs {
+            if self.rg().mutated(Mutation::FitCheckSkipsNames) {
+                break;
+            }
             self.check_commit_room(n)?;
         }
         Ok(needs)

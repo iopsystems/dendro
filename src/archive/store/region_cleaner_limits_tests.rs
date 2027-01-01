@@ -334,7 +334,10 @@ fn carries_that_cannot_fit_are_refused_before_a_row_is_read() {
 }
 
 /// The same for caller rows (§R7.4 step 4): a name with 20 MiB of live
-/// rows, one of them in each victim, is refused before a row is read.
+/// rows, one of them in each victim, is refused before a row is read, and
+/// before the victim's other items are moved.
+///
+/// Red under `FitCheckSkipsNames`.
 #[test]
 fn caller_rows_that_cannot_fit_are_refused_before_a_row_is_read() {
     let _h = hooks();
@@ -353,6 +356,7 @@ fn caller_rows_that_cannot_fit_are_refused_before_a_row_is_read() {
     let mut x = 0;
     for k in 0..4 {
         t.caller([10_000 + k], 50);
+        t.rows("w", [k + 1], 1000);
         t.rows("x", x + 1..=x + 50, 64 << 10);
         x += 50;
         t.change();
@@ -363,6 +367,9 @@ fn caller_rows_that_cannot_fit_are_refused_before_a_row_is_read() {
     let first = read() - r0;
     assert!(first < 8 << 20, "the pass read {first} bytes");
     assert!(t.stats().regions_uncleanable >= 4, "{:?}", t.stats());
+    // Refused before anything is written: the rows of `w` beside the
+    // name's stay where they are.
+    assert_eq!(t.stats().bytes_cleaned, 0, "{:?}", t.stats());
     t.live_checks();
     verified(&t.path);
 }

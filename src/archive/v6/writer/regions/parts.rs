@@ -732,7 +732,9 @@ impl LogWriter {
         let (start, region_bytes) = (self.rg().start(p), self.rg().region_bytes);
         if self.media.len_now()? < start + region_bytes {
             if let Err(e) = self.media.grow_to(&self.faults, start + region_bytes) {
-                self.rg_mut().clean.growth_failed = true;
+                if !self.rg().mutated(Mutation::ColdGrowthNotCounted) {
+                    self.rg_mut().clean.growth_failed = true;
+                }
                 self.cold_failed(&e);
                 return Err(e);
             }

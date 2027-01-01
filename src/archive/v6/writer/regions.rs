@@ -704,6 +704,32 @@ pub(crate) enum Mutation {
     /// A cleaning reads the records of each caller name's runs for that
     /// name alone, once to check it fits and once to carry it.
     CallerRowsReadPerName,
+    /// A failed growth of the file for a region change does not count as
+    /// the pass's failed growth.
+    ChangeGrowthNotCounted,
+    /// A failed growth of the file for a cold region does not count as the
+    /// pass's failed growth.
+    ColdGrowthNotCounted,
+    /// A failed growth counts for every later pass, not only its own.
+    GrowthFailedNeverReset,
+    /// The check before a victim's first row is read leaves out its caller
+    /// names.
+    FitCheckSkipsNames,
+    /// The check before a victim's first row is read leaves out its
+    /// streams.
+    FitCheckSkipsStreams,
+    /// Step 3 splits a victim's blobs over calls by their entries only, not
+    /// by 4 MiB or half a region of blobs.
+    MoveChunkIgnoresBytes,
+    /// Step 3 makes its next `MoveBlobs` though a change is owed.
+    MoveIgnoresOwed,
+    /// Step 5 writes parts though a change is owed.
+    PartsIgnoreOwed,
+    /// The single retries of a refused group go on though a change is owed.
+    RetriesIgnoreOwed,
+    /// A group of carries leaves no room beside the newest `Index` and a
+    /// marker for framing and meta.
+    NoCarrySlack,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -785,6 +811,16 @@ impl Mutation {
             Mutation::FinalFreesAreCallers,
             Mutation::CopiesClean,
             Mutation::CallerRowsReadPerName,
+            Mutation::ChangeGrowthNotCounted,
+            Mutation::ColdGrowthNotCounted,
+            Mutation::GrowthFailedNeverReset,
+            Mutation::FitCheckSkipsNames,
+            Mutation::FitCheckSkipsStreams,
+            Mutation::MoveChunkIgnoresBytes,
+            Mutation::MoveIgnoresOwed,
+            Mutation::PartsIgnoreOwed,
+            Mutation::RetriesIgnoreOwed,
+            Mutation::NoCarrySlack,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -1113,6 +1149,16 @@ enum Mutation {
     FinalFreesAreCallers,
     CopiesClean,
     CallerRowsReadPerName,
+    ChangeGrowthNotCounted,
+    ColdGrowthNotCounted,
+    GrowthFailedNeverReset,
+    FitCheckSkipsNames,
+    FitCheckSkipsStreams,
+    MoveChunkIgnoresBytes,
+    MoveIgnoresOwed,
+    PartsIgnoreOwed,
+    RetriesIgnoreOwed,
+    NoCarrySlack,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -2246,7 +2292,9 @@ impl LogWriter {
         if len < start + region_bytes {
             if let Err(e) = self.media.grow_to(&self.faults, start + region_bytes) {
                 undo(self, false);
-                self.rg_mut().clean.growth_failed = true;
+                if !self.rg().mutated(Mutation::ChangeGrowthNotCounted) {
+                    self.rg_mut().clean.growth_failed = true;
+                }
                 if is_enospc(&e) {
                     self.rg_mut().enospc = true;
                 }

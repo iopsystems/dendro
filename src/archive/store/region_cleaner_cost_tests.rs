@@ -8,6 +8,7 @@
 use super::*;
 use crate::archive::v6::io::test_io::FAIL_LEN_AFTER_ONE;
 use crate::archive::v6::ops::Op;
+use crate::archive::v6::sim::fs::{CrashMode, FullVolume, SimFs};
 
 /// `n` streams with 100-byte names, one row each: an inline `Index` of
 /// about 136 bytes a stream, that no part can hold.
@@ -722,4 +723,265 @@ fn a_refused_victim_is_tried_again_when_the_head_changes() {
     t.rows("y", [100_000], 10);
     t.live_checks();
     verified(&t.path);
+}
+
+/// §R7.4: the growth of the file that a carry's region change needs
+/// fails (with an error that is not `ENOSPC`). The pass ends on a
+/// failure that met a failed growth, so no pass runs again while the
+/// head region is the same: ten small commits after it read nothing.
+/// Before the fix they read 7,864,320 bytes.
+///
+/// Red under `ChangeGrowthNotCounted`.
+#[test]
+fn a_failed_growth_for_a_region_change_pauses_cleaning() {
+    let _h = hooks();
+    let (_fs, mut t) = tsim(false);
+    t.rows("w", 1..=12, 64 << 10);
+    t.rows("x", 1..=45, 64 << 10);
+    t.change();
+    t.rows("v", 1..=54, 64 << 10);
+    t.w(|w| w.set_cleaning_here(true));
+    t.faults.set_fail_resize(true);
+    t.retire("x", i64::MAX);
+    assert_eq!(
+        t.w(|w| w.last_pass()).map(|p| p.0),
+        Some(PassEnd::Failed),
+        "{:?}",
+        t.w(|w| w.last_clean_failure())
+    );
+    let r0 = read();
+    for k in 0..10 {
+        t.rows("y", [k], 10);
+    }
+    let got = read() - r0;
+    t.faults.set_fail_resize(false);
+    assert_eq!(got, 0, "the small commits read");
+    t.live_checks();
+    verified(&t.path);
+}
+
+/// §R7.4: a failed growth pauses cleaning after the pass that met it
+/// only. A victim holds segment blobs, which a cleaning moves to a cold
+/// region. The first pass fails to grow the file for that region and
+/// pauses cleaning until the head region changes. After the change,
+/// growth works, and a later pass fails on a write in the cold region,
+/// which leaves the head region in place: that pass does not pause
+/// cleaning, so the next commit runs a pass again.
+///
+/// Red under `GrowthFailedNeverReset`.
+#[test]
+fn a_failed_growth_pauses_only_after_the_pass_that_met_it() {
+    let fixture = || {
+        let (fs, mut t) = tsim(false);
+        let id = t.id;
+        for q in 1..=12u64 {
+            let m = SegmentMeta {
+                rows: 1,
+                first_ts: q as i64 * 10,
+                last_ts: q as i64 * 10 + 1,
+            };
+            t.db()
+                .insert_segment(id, "s", q, &m, &vec![q as u8; 64 << 10])
+                .unwrap();
+        }
+        t.rows("x", 1..=45, 64 << 10);
+        t.change();
+        t.w(|w| w.set_cleaning_here(true));
+        t.faults.set_fail_resize(true);
+        t.retire("x", i64::MAX);
+        t.faults.set_fail_resize(false);
+        assert_eq!(t.w(|w| w.last_pass()).map(|p| p.0), Some(PassEnd::Failed));
+        t.w(|w| w.set_cleaning_here(false));
+        t.change();
+        t.w(|w| w.set_cleaning_here(true));
+        (fs, t)
+    };
+    let mut seen = false;
+    for k in 1..20 {
+        let _h = hooks();
+        let (_fs, mut t) = fixture();
+        let (head, passes) = (t.head(), t.w(|w| w.clean_passes().0));
+        t.fail_in(k);
+        let id = t.id;
+        let _ = t.db().insert_wal_rows(id, &[row("y", 1, 10)]);
+        t.faults.set(None);
+        let failure = t.w(|w| w.last_clean_failure());
+        let in_blobs = failure.as_ref().is_some_and(|f| f.0 == "blobs");
+        if t.w(|w| w.clean_passes().0) != passes + 1 || !in_blobs || t.head() != head {
+            continue;
+        }
+        seen = true;
+        t.rows("y", [2], 10);
+        assert_eq!(
+            t.w(|w| w.clean_passes().0),
+            passes + 2,
+            "k {k}: no pass ran after {failure:?}"
+        );
+        t.live_checks();
+        verified(&t.path);
+        break;
+    }
+    assert!(seen, "no failure in step 3 that kept the head region");
+}
+
+/// §R7.4: a failed sync marker after a cleaning's step 2 commit leaves a
+/// change owed, and the cleaning stops before step 3's `MoveBlobs`: one
+/// region left. Made anyway, the `MoveBlobs` commit would make the
+/// change, and its own failed marker leave a second.
+///
+/// Red under `MoveIgnoresOwed`.
+#[test]
+fn a_change_owed_stops_the_cleaning_before_its_move() {
+    let _h = hooks();
+    let (_fs, mut t) = tsim(false);
+    victim_fixture(&mut t);
+    t.w(|w| w.set_cleaning_here(true));
+    let before = t.stats().regions_abandoned;
+    FAIL_LEN_AFTER_ONE.with(|f| f.set(crate::archive::v6::log::MARKER_LEN));
+    t.retire("x", i64::MAX);
+    FAIL_LEN_AFTER_ONE.with(|f| f.set(0));
+    let failure = t.w(|w| w.last_clean_failure());
+    assert_eq!(failure.as_ref().map(|f| f.0), Some("blobs"), "{failure:?}");
+    assert_eq!(t.stats().regions_abandoned - before, 1, "{:?}", t.stats());
+    t.rows("y", [1], 10);
+    t.live_checks();
+    verified(&t.path);
+}
+
+/// §R7.4: a failed sync marker after a cleaning's `MoveBlobs` leaves a
+/// change owed, and the cleaning stops before step 5 writes its victim's
+/// parts again (the last step it reached is step 4's documents, which
+/// this cold victim has none of). It is not complete. Made anyway, step 5
+/// runs while the change is owed and the cleaning counts as complete.
+///
+/// Red under `PartsIgnoreOwed`.
+#[test]
+fn a_change_owed_stops_the_cleaning_before_its_parts() {
+    let _p = super::super::small_parts();
+    let _h = hooks();
+    let (_fs, mut t) = tsim(false);
+    super::super::parts_victim_fixture(&mut t);
+    let before = t.stats();
+    FAIL_LEN_AFTER_ONE.with(|f| f.set(crate::archive::v6::log::MARKER_LEN));
+    t.rows("y", [1], 10);
+    FAIL_LEN_AFTER_ONE.with(|f| f.set(0));
+    let failure = t.w(|w| w.last_clean_failure());
+    assert_eq!(
+        failure.as_ref().map(|f| f.0),
+        Some("documents"),
+        "{failure:?}"
+    );
+    let after = t.stats();
+    assert_eq!(after.cleanings, before.cleanings, "{after:?}");
+    assert_eq!(after.regions_abandoned - before.regions_abandoned, 1);
+    t.rows("y", [2], 10);
+    t.live_checks();
+    verified(&t.path);
+}
+
+/// §R7.4: a refused group of carries is tried one operation at a time,
+/// and when the sync marker after one of those commits fails, the
+/// cleaning stops before the next: one region left. Made anyway, each
+/// single commit would make the owed change and leave another region.
+///
+/// Red under `RetriesIgnoreOwed`.
+#[test]
+fn a_change_owed_stops_the_single_retries_of_a_refused_group() {
+    let _h = hooks();
+    let (_fs, mut t) = tsim(false);
+    many_streams(&mut t, 20_000);
+    for s in 0..20 {
+        caller_row(&mut t, &format!("c{s}"), 1, 100 << 10);
+    }
+    t.change();
+    for s in 0..20 {
+        caller_row(&mut t, &format!("c{s}"), 2, 100);
+    }
+    t.rows("x", 1..=16, 64 << 10);
+    t.change();
+    t.w(|w| w.set_cleaning_here(true));
+    t.w(|w| w.set_carry_limit_for_test(Some(u64::MAX)));
+    let before = t.stats().regions_abandoned;
+    FAIL_LEN_AFTER_ONE.with(|f| f.set(crate::archive::v6::log::MARKER_LEN));
+    t.retire("x", i64::MAX);
+    FAIL_LEN_AFTER_ONE.with(|f| f.set(0));
+    let failure = t.w(|w| w.last_clean_failure());
+    assert_eq!(
+        failure.as_ref().map(|f| f.0),
+        Some("caller rows"),
+        "{failure:?}"
+    );
+    assert_eq!(t.stats().regions_abandoned - before, 1, "{:?}", t.stats());
+    t.rows("y", [1], 10);
+    t.live_checks();
+    verified(&t.path);
+}
+
+/// §R7.4 step 3, in 16 MiB regions: a victim with 6 MiB of segment blobs
+/// moves them in `MoveBlobs` calls of at most 4 MiB of blobs each, so a
+/// cleaning whose first write in step 3 fails has read at most 4 MiB of
+/// blobs before it. In 4 MiB regions a victim at most half live holds
+/// no more blobs than one call takes.
+///
+/// Red under `MoveChunkIgnoresBytes`.
+#[test]
+fn a_victims_blobs_are_moved_in_calls_of_at_most_4_mib() {
+    let fixture = || {
+        let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
+        let path = fs.path("c.dendro");
+        let faults = Faults::none();
+        let layout = Layout::Regions {
+            region_bytes: 16 << 20,
+        };
+        let mut db = ArchiveMut::create_with_layout_faults(&path, layout, faults.clone()).unwrap();
+        let meta = SourceMeta {
+            labels: [("n".to_string(), "a".to_string())].into_iter().collect(),
+            metadata: Default::default(),
+            clock_anchor_wall_ns: 0,
+        };
+        let id = db.insert_source(&meta).unwrap();
+        let src = db.with_log_writer(|w| *w.catalog().sources.keys().next().unwrap());
+        db.with_log_writer(|w| w.set_cleaning_here(false));
+        let mut t = T {
+            _d: tempfile::tempdir().unwrap(),
+            path,
+            db: Some(db),
+            faults,
+            id,
+            src,
+        };
+        for q in 1..=40u64 {
+            let m = SegmentMeta {
+                rows: 1,
+                first_ts: q as i64 * 10,
+                last_ts: q as i64 * 10 + 1,
+            };
+            t.db()
+                .insert_segment(id, "s", q, &m, &vec![q as u8; 150 << 10])
+                .unwrap();
+        }
+        t.rows("x", 1..=150, 64 << 10);
+        t.change();
+        t.w(|w| w.set_cleaning_here(true));
+        (fs, t)
+    };
+    let mut seen = None;
+    for k in 1..40 {
+        let _h = hooks();
+        let (_fs, t) = fixture();
+        let op = retire_op(&t, "x");
+        t.fail_in(k);
+        let r0 = read();
+        let _ = t.w(|w| w.commit(&[op]));
+        let got = read() - r0;
+        t.faults.set(None);
+        if t.w(|w| w.last_clean_failure())
+            .is_some_and(|f| f.0 == "blobs")
+        {
+            seen = Some(got);
+            break;
+        }
+    }
+    let got = seen.expect("a failure in step 3");
+    assert!(got < (4 << 20) + (1 << 20), "read {got} bytes before it");
 }
