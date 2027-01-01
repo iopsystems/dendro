@@ -746,7 +746,11 @@ pub struct CopiedDocuments {
 /// `Index` larger than an empty region once what can move is in parts is
 /// refused, and the writer then takes no further commit.
 /// A writer opened with one layout refuses a file of the other with
-/// [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature).
+/// [`Error::UnsupportedFeature`](crate::Error::UnsupportedFeature), and
+/// converts a v4 or v5 file in place to its own layout.
+/// [`snapshot_into`](crate::archive::Archive::snapshot_into) and
+/// [`serialize`](crate::archive::Archive::serialize) write the layout of
+/// the file they copy; `copy_sources_into` writes the destination's.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Layout {

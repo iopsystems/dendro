@@ -24,7 +24,7 @@ use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::ops::{decode_commit_in, MoveBlob, Op, MOVE_DATA, MOVE_INDEX};
 use crate::archive::v6::record::{encode_seeded, read_framed, Kind, Layout};
 use crate::archive::v6::region::{addr, seed_crc, seq_of, Mapped};
-use crate::archive::v6::sys::{self, Durability};
+use crate::archive::v6::sys::Durability;
 use crate::error::{Error, Result};
 
 /// The most bytes in one `Blobs` record of moved blobs, besides half a
@@ -298,7 +298,7 @@ impl LogWriter {
                 &meta,
                 &body,
             );
-            let wrote = sys::write_at(self.file(), &self.faults, &rec, c.next);
+            let wrote = self.media.write_at(&self.faults, &rec, c.next);
             trace(|| format!("Blobs of {} blobs at {:#x}: {wrote:?}", blobs.len(), c.next));
             if let Err(e) = wrote {
                 self.cold_failed(&e);
@@ -324,7 +324,7 @@ impl LogWriter {
             r.cold = Some(Cold { next, ..c });
             r.ends.insert(c.seq, next);
         }
-        let synced = sys::sync(self.file(), &self.faults, Durability::Commit);
+        let synced = self.media.sync(&self.faults, Durability::Commit);
         trace(|| format!("Blobs sync: {synced:?}"));
         if let Err(e) = synced {
             self.cold_failed(&e);

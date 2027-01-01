@@ -101,6 +101,31 @@ fn layout_choice(layout: Layout) -> super::super::v6::writer::LayoutChoice {
     }
 }
 
+/// The layout [`ArchiveMut::create`] and [`ArchiveMut::open`] write: the
+/// linear layout, or, with the `test-support` feature and
+/// `DENDRO_TEST_LAYOUT=regions` in the environment when it is first asked,
+/// the regions layout at its default size (`regions:<MiB>` for another),
+/// so that a test binary runs whole on region files.
+fn default_layout() -> Layout {
+    #[cfg(feature = "test-support")]
+    {
+        static LAYOUT: std::sync::OnceLock<Layout> = std::sync::OnceLock::new();
+        *LAYOUT.get_or_init(|| {
+            let v = std::env::var("DENDRO_TEST_LAYOUT").unwrap_or_default();
+            match v.split_once(':') {
+                _ if v.is_empty() || v == "linear" => Layout::Linear,
+                _ if v == "regions" => Layout::regions(),
+                Some(("regions", mib)) => Layout::Regions {
+                    region_bytes: mib.parse::<u64>().expect("regions:<MiB>") << 20,
+                },
+                _ => panic!("DENDRO_TEST_LAYOUT {v}: linear, regions or regions:<MiB>"),
+            }
+        })
+    }
+    #[cfg(not(feature = "test-support"))]
+    Layout::Linear
+}
+
 fn no_source(source_id: i64) -> Error {
     Error::Message(format!("no source with id {source_id}"))
 }
@@ -128,7 +153,11 @@ impl ArchiveMut {
     }
 
     pub(crate) fn create_with(path: &Path, faults: Faults) -> Result<Self> {
-        Ok(Self::wrap(LogWriter::create(path, faults)?))
+        Ok(Self::wrap(LogWriter::create_as(
+            path,
+            faults,
+            layout_choice(default_layout()),
+        )?))
     }
 
     /// [`create`](Self::create) in `layout`. **Unstable**: see [`Layout`].
@@ -192,10 +221,14 @@ impl ArchiveMut {
 
     /// [`open`](Self::open) for a writer of `layout`. **Unstable**: see
     /// [`Layout`]. A file of the other layout is refused with
-    /// [`Error::UnsupportedFeature`]. A v4 or v5 file is converted only for
-    /// [`Layout::Linear`]; [`Layout::Regions`] refuses it with
-    /// [`Error::UnsupportedFeature`], writing nothing (without `read-v5`,
-    /// with [`Error::ReadV5Disabled`]). For [`Layout::Regions`], a failed
+    /// [`Error::UnsupportedFeature`]. A v4 or v5 file is converted in place
+    /// as [`open`](Self::open) converts one, to `layout`: for
+    /// [`Layout::Regions`], a region file of its `region_bytes`, written
+    /// densely (FORMAT-v6-regions §R9); without `read-v5` it is
+    /// [`Error::ReadV5Disabled`]. A v4 or v5 file with a blob that does not
+    /// fit one region beside its `Index`, such as a 9 MiB segment at the
+    /// default 8 MiB regions, is refused and left as it was; a larger
+    /// `region_bytes` converts it. For [`Layout::Regions`], a failed
     /// read of the newest `Index` during the open fails the open with
     /// [`Error::Io`]; nothing is written to the file and the lock is
     /// released.
@@ -243,7 +276,7 @@ impl ArchiveMut {
     }
 
     pub(crate) fn open_with(path: &Path, faults: Faults) -> Result<Self> {
-        Self::open_with_as(path, faults, Layout::Linear)
+        Self::open_with_as(path, faults, default_layout())
     }
 
     /// [`open_with_layout`](Self::open_with_layout) with the filesystem
@@ -259,22 +292,15 @@ impl ArchiveMut {
 
     fn open_with_as(path: &Path, faults: Faults, layout: Layout) -> Result<Self> {
         let format = format_of(sniff(path)?)?;
-        if matches!(format, super::Format::Older(_)) && matches!(layout, Layout::Regions { .. }) {
-            return Err(Error::UnsupportedFeature {
-                what: path.display().to_string(),
-                feature: "layout: the file is a v4 or v5 archive, which a writer opened with \
-                          Layout::Regions does not convert; open it with Layout::Linear to \
-                          convert it to the linear layout"
-                    .into(),
-            });
-        }
         #[cfg(feature = "read-v5")]
-        if let (super::Format::Older(v), Layout::Linear) = (format, layout) {
+        if let super::Format::Older(v) = format {
             super::super::convert::hooks::reach(
                 super::super::convert::hooks::Point::AfterSniff,
                 path,
             );
-            if let Some(w) = super::super::convert::in_place(path, v, faults.clone())? {
+            if let Some(w) =
+                super::super::convert::in_place(path, v, faults.clone(), layout_choice(layout))?
+            {
                 return Ok(Self::wrap(w));
             }
         }
@@ -322,6 +348,33 @@ impl ArchiveMut {
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_with_faults(path: &Path, faults: &super::Faults) -> Result<Self> {
         Self::open_with(path, faults.0.clone())
+    }
+
+    /// [`create_with_layout`](Self::create_with_layout), with the
+    /// writer's filesystem calls passing through `faults`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn create_with_layout_and_faults(
+        path: &Path,
+        layout: Layout,
+        faults: &super::Faults,
+    ) -> Result<Self> {
+        Ok(Self::wrap(LogWriter::create_as(
+            path,
+            faults.0.clone(),
+            layout_choice(layout),
+        )?))
+    }
+
+    /// [`open_with_layout`](Self::open_with_layout), with the writer's
+    /// filesystem calls, and those of a conversion in place, passing
+    /// through `faults`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_with_layout_and_faults(
+        path: &Path,
+        layout: Layout,
+        faults: &super::Faults,
+    ) -> Result<Self> {
+        Self::open_with_as(path, faults.0.clone(), layout)
     }
 
     /// The writer thread's open: the same as [`open`](Self::open).

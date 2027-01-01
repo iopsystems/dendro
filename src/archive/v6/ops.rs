@@ -318,6 +318,49 @@ pub(crate) fn encode_commit_in<B: AsRef<[u8]>>(
     (meta, body)
 }
 
+/// Split a live-row or caller-row operation of more than one row in two:
+/// `op` keeps the first half of its rows, and the second half, in row
+/// order, is returned as an operation of its own. Any other operation is
+/// left as it is, and `None` returned.
+pub(crate) fn halve_rows<B>(op: &mut Op<B>) -> Option<Op<B>> {
+    match op {
+        Op::WalRows { source_id, rows } if rows.len() > 1 => Some(Op::WalRows {
+            source_id: *source_id,
+            rows: rows.split_off(rows.len() / 2),
+        }),
+        Op::CallerRows {
+            source_id,
+            name,
+            rows,
+        } if rows.len() > 1 => Some(Op::CallerRows {
+            source_id: *source_id,
+            name: name.clone(),
+            rows: rows.split_off(rows.len() / 2),
+        }),
+        _ => None,
+    }
+}
+
+/// The bytes `op` adds to a commit's meta and to its body, as
+/// [`encode_commit`] lays them out: a commit's meta is 4 bytes plus the sum
+/// of its operations' metas, and its body the sum of their bodies. Nothing
+/// is copied or checksummed.
+pub(crate) fn op_lens<B: AsRef<[u8]>>(op: &Op<B>) -> (u64, u64) {
+    let mut body = 0u64;
+    let mut blob = |b: &B| {
+        let len = b.as_ref().len();
+        body += len as u64;
+        Blob {
+            offset: 0,
+            len: len32(len),
+            crc: 0,
+        }
+    };
+    let mut meta = Vec::new();
+    put_op(&mut meta, op, &mut blob, None);
+    (meta.len() as u64, body)
+}
+
 fn put_op<B>(
     out: &mut Vec<u8>,
     op: &Op<B>,

@@ -196,15 +196,81 @@ fn a_reopened_writer_writes_the_missing_marker() {
     assert_eq!(sent, vec![1]);
     // The killed writer kept zeros ahead of its log (FORMAT-v6.md §10.1).
     // The log ends after its last nonzero byte, `end_sync`'s last byte.
+    // A region file keeps its zeros inside the head region and its length
+    // whole regions (FORMAT-v6-regions §R7.5), so this holds for the
+    // linear layout only.
     let bytes = std::fs::read(&path).unwrap();
     let log_end = bytes.len() - bytes.iter().rev().take_while(|&&b| b == 0).count();
     assert!(log_end < bytes.len(), "zeros follow the log");
     let _db = ArchiveMut::open(&path).unwrap();
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().len(),
-        log_end as u64 + 64,
-        "the open removes the zeros and appends one 64-byte marker"
-    );
+    if std::env::var_os("DENDRO_TEST_LAYOUT").is_none() {
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            log_end as u64 + 64,
+            "the open removes the zeros and appends one 64-byte marker"
+        );
+    }
     sent.extend(shipped(&publisher.next(&reader).unwrap()));
     assert_eq!(sent, vec![1, 2]);
+}
+
+/// A region file (FORMAT-v6-regions §R10): a commit whose write landed
+/// and whose sync failed is in the head region, and a reader's plain view
+/// takes it, since a record after it checks; the publisher reads through
+/// the synced view (§R2.5, §R8), which does not, and ships it never. The
+/// next commit, after the writer left the region (§R6.4), ships.
+#[test]
+fn an_unsynced_commit_of_a_region_file_is_not_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("g.dendro");
+    let faults = Faults::new();
+    let mut db = ArchiveMut::create_with_layout_and_faults(
+        &path,
+        dendro::archive::Layout::regions(),
+        &faults,
+    )
+    .unwrap();
+    let id = db.insert_source(&meta()).unwrap();
+    db.insert_wal_rows(id, &[row(1)]).unwrap();
+    // Call 1 is the commit's write; every later call fails, its sync
+    // among them.
+    faults.fail_from_in(2);
+    assert!(db.insert_wal_rows(id, &[row(2)]).is_err());
+    faults.clear();
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        u16::from_le_bytes([bytes[50], bytes[51]]) & 1,
+        1,
+        "a region file"
+    );
+
+    let reader = Archive::open(&path).unwrap();
+    let live: Vec<i64> = reader
+        .live_wal(id, "s")
+        .unwrap()
+        .iter()
+        .map(|r| r.ts)
+        .collect();
+    assert_eq!(live, vec![1, 2], "a reader's plain view takes the commit");
+    let (mut publisher, opening) = ArchivePublisher::catching_up(&reader, 0).unwrap();
+    let mut sent = shipped(&opening);
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    assert_eq!(sent, vec![1], "only the synced commit is framed");
+
+    db.insert_wal_rows(id, &[row(3)]).unwrap();
+    sent.extend(shipped(&publisher.next(&reader).unwrap()));
+    assert_eq!(sent, vec![1, 3]);
+    drop(db);
+    assert_eq!(publish_all(&Archive::open(&path).unwrap()), vec![1, 3]);
+}
+
+#[path = "support/region_files.rs"]
+mod region_files;
+
+/// Every test in this file again, on region files: the replication stream
+/// does not depend on the layout, and the publisher reads a region file
+/// through its synced view (FORMAT-v6-regions §R10, §R8).
+#[test]
+fn every_test_here_passes_on_region_files() {
+    region_files::rerun_on_region_files("every_test_here_passes_on_region_files", &[]);
 }

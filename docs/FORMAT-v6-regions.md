@@ -2884,13 +2884,43 @@ it gone. Both are `Evicted`.
   can mix regions from different moments; each record checks only under
   its own region's header, so items of a region caught mid-reuse read as
   `Evicted`. Use `snapshot_into`.
-- **`snapshot_into`, `serialize`, `copy_sources_into*`, conversion from
-  v4 and v5** write a region file densely: head regions filled in order,
+- **`snapshot_into`, `serialize`, `copy_sources_into*`, conversion from v4
+  and v5** write a region file densely: head regions filled in order,
   segments in `last_ts` order as §10.6's copy orders them, documents last,
   one `Index` at each region start and one before `Closed`, each at most
   T, with parts (§R3.1) written to cold regions before the `Index` that
-  first names them. Copies read
-  regions oldest `seq` first and restart on `Evicted`, at most three times.
+  first names them. Copies read regions oldest `seq` first and restart on
+  `Evicted`, three runs in all. `snapshot_into` and `serialize` of a
+  region file write a region file with its `region_bytes`, and of a linear
+  file a linear file; `copy_sources_into*` write the destination's layout,
+  and a conversion in place the layout its writer is opened with. A copy
+  of a region file is whole regions, at least one. Rows and caller rows
+  come before the segments. `snapshot_into`, `serialize` and a conversion
+  write the rows of one stream or one name in operations of at most 256
+  KiB of rows, each row counted with 36 bytes of meta and the operation's
+  name not counted, or of fewer rows when the room the commit has is less,
+  or of one larger row, so that each fits a commit; `copy_sources_into*`
+  stage the rows of one stream or one name as one operation of the
+  caller's commit. dendro sizes each commit of a copy to the room the head
+  region has when the commit starts, or, when its first operation does not
+  fit there, to an empty region's beside the `Index` the region change
+  will write: the `Index` of what is committed so far, as planned with its
+  parts, and 64 bytes for the new regions' entries. A copy can fail where
+  its source did not: rows, caller rows and clock offsets are copied
+  before the segments, so a segment, a document or one row (a caller row
+  with its name) that filled most of a region beside a small `Index` in
+  the source does not fit beside one that entries which stay inline, such
+  as clock offsets or a large metadata map, have grown. The copy is then
+  refused and writes no file. Each caller-row operation of the copy adds
+  an entry to the `Index`, so many small caller rows can also be refused
+  when the `Index` leaves only a few KiB of a region. dendro reads the
+  blobs a copy of a region file needs ahead of the writes, oldest `seq`
+  first and in log order within a region, up to 256 MiB, and reads the
+  rest as it writes them. A `copy_sources_into*` is one commit of the
+  caller's transaction, so it must fit an empty head region beside the
+  `Index`, or it is refused with nothing written (§R6.2). A copy inside a
+  caller's `read_snapshot` does not restart: opening again would move the
+  caller's view.
 - **`verify`**: §12.5's checks on the newest head region's log; every
   blob a read can return, with §R8.3's header check; the `Regions` section
   against the header vector; every part that any `Index` in the newest

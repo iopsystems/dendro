@@ -237,6 +237,11 @@ mod tests {
 /// fail with `EIO` for as long as they are set, and an offset past which
 /// every write fails with `ENOSPC`, as on a volume whose blocks before it
 /// are allocated and whose others are not.
+///
+/// The hooks see only a file through the `sys` layer (`sys::Handle`, real
+/// or simulated). A writer or reader on in-memory media (`serialize`,
+/// `open_bytes`) bypasses them: nothing it reads or writes is counted, and
+/// no range or offset set here fails it.
 #[cfg(test)]
 pub(crate) mod test_io {
     use std::cell::{Cell, RefCell};

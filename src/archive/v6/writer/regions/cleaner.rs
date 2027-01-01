@@ -54,6 +54,13 @@ thread_local! {
     static CLEANING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The cleaning passes run by region writers on this thread, whatever
+    /// the writer: a test of a writer it cannot reach (a copy's) reads it.
+    pub(crate) static PASSES_ON_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Turn the cleaner on or off for region writers this thread creates or
 /// opens from now on: on by default. Off, a test drives the cleaning
 /// operations itself, or compares a run without cleaning.
@@ -485,6 +492,17 @@ impl Regions {
 }
 
 impl LogWriter {
+    /// No cleaning in this writer: for a dense copy (`snapshot_into`,
+    /// `serialize`, a conversion), whose head regions must fill in order
+    /// (§R9). A cleaning would move what the copy wrote, and its dead bytes
+    /// are the source's, which the copy does not write.
+    pub(crate) fn without_cleaning(mut self) -> Self {
+        if let Some(r) = self.regions.as_deref_mut() {
+            r.clean.on = r.mutated(Mutation::CopiesClean);
+        }
+        self
+    }
+
     /// One cleaning pass (§R7.4), after a commit's sync. Nothing it meets
     /// fails the commit: a failed write or sync ends the pass, as §R7.4
     /// says, and leaves the head region or the open cold region as any such
@@ -606,6 +624,8 @@ impl LogWriter {
             r.clean.full_at = Some(r.head_in_use().seq);
         }
         r.clean.passes += 1;
+        #[cfg(test)]
+        PASSES_ON_THREAD.with(|n| n.set(n.get() + 1));
         r.clean.most_victims = r.clean.most_victims.max(victims);
         let in_use: BTreeSet<u64> = r.in_use.values().map(|u| u.seq).collect();
         r.clean.cleaned.retain(|s| in_use.contains(s));
@@ -1129,8 +1149,8 @@ impl LogWriter {
 
     /// Write `b` at file offset `at`, past the writer: a test's damage.
     #[cfg(test)]
-    pub(crate) fn overwrite_for_test(&self, at: u64, b: &[u8]) {
-        crate::archive::v6::sys::write_at(self.file(), &self.faults, b, at).unwrap();
+    pub(crate) fn overwrite_for_test(&mut self, at: u64, b: &[u8]) {
+        self.media.write_at(&self.faults, b, at).unwrap();
     }
 
     /// The failures counted toward the cap (§R6.3) and cleaning's own

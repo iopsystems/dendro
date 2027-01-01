@@ -211,3 +211,14 @@ fn a_writer_open_that_finds_a_v5_file_keeps_its_conversions_lock() {
     assert!(opened.is_err(), "the v5 file is not opened as v6");
     converted.unwrap();
 }
+
+#[path = "support/region_files.rs"]
+mod region_files;
+
+/// Every test in this file again, on region files: the replication stream
+/// does not depend on the layout, and the publisher reads a region file
+/// through its synced view (FORMAT-v6-regions §R10, §R8).
+#[test]
+fn every_test_here_passes_on_region_files() {
+    region_files::rerun_on_region_files("every_test_here_passes_on_region_files", &[]);
+}
