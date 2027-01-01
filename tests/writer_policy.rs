@@ -403,21 +403,12 @@ fn a_repeat_across_two_entries_of_one_tick_is_counted() {
     archive.join().unwrap();
 }
 
-/// Fail every write from now on, and stop failing them `ms` later.
-fn fail_for(faults: &Faults, ms: u64) -> std::thread::JoinHandle<()> {
-    faults.fail_from_next();
-    let faults = faults.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(ms));
-        faults.clear();
-    })
-}
-
 /// A failed write is a condition that can clear, so the writer retries it
-/// rather than dying on it, for a tick and for a seal. The writes fail for
-/// 30 ms, inside the retry schedule of 10, 50 and 250 ms. A seal retried
-/// this way reuses its sequence number: the stream ends with `seq 0`, not a
-/// hole per attempt.
+/// rather than dying on it, for a tick and for a seal. Each meets one failed
+/// call, its first, so it gets through on the first of the three retries the
+/// schedule allows; the fault ends by count rather than by time, so a slow
+/// writer thread meets it all the same. A seal retried this way reuses its
+/// sequence number: the stream ends with `seq 0`, not a hole per attempt.
 #[test]
 fn a_failed_write_is_retried_rather_than_fatal() {
     let dir = tempfile::tempdir().unwrap();
@@ -428,18 +419,16 @@ fn a_failed_write_is_retried_rather_than_fatal() {
     let id = w.source_id();
     w.sync().unwrap();
 
-    let clearer = fail_for(&faults, 30);
+    faults.fail_next();
     w.wal(vec![row(1_000)]).unwrap();
     // Blocks until the tick is committed, which is after a retry got past
     // the failing writes. A writer that died would make this an `Err`.
     w.sync().unwrap();
-    clearer.join().unwrap();
     assert!(faults.fired(), "the tick met a failed write");
 
-    let clearer = fail_for(&faults, 30);
+    faults.fail_next();
     w.seal(vec!["s".to_string()]).unwrap();
     w.sync().unwrap();
-    clearer.join().unwrap();
     assert!(faults.fired(), "the seal met a failed write");
 
     let db = Archive::open(&path).unwrap();
@@ -455,8 +444,8 @@ fn a_failed_write_is_retried_rather_than_fatal() {
     archive.join().unwrap();
 }
 
-/// A discard of live rows that meets failing writes is retried, and gets
-/// through once they succeed again.
+/// A discard of live rows that meets a failed write is retried, and gets
+/// through once writes succeed again.
 #[test]
 fn a_discard_is_retried_through_a_failed_write() {
     let dir = tempfile::tempdir().unwrap();
@@ -468,12 +457,11 @@ fn a_discard_is_retried_through_a_failed_write() {
     w.wal(vec![row(1_000)]).unwrap();
     w.sync().unwrap();
 
-    let clearer = fail_for(&faults, 30);
+    faults.fail_next();
     assert_eq!(
         w.discard_live_rows(Box::new(|s: &str| s == "s")).unwrap(),
         1
     );
-    clearer.join().unwrap();
     assert!(faults.fired(), "the discard met a failed write");
 
     let db = Archive::open(&path).unwrap();
