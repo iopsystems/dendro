@@ -18,6 +18,7 @@ use crate::archive::v6::region::Role;
 use crate::archive::v6::writer::regions::set_part_limits;
 use crate::archive::{Archive, ArchiveMut, Depth, Layout, SegmentMeta, SourceMeta};
 
+mod open_rules;
 mod random_clean;
 
 const LAYOUT: Layout = Layout::Regions {
@@ -1281,7 +1282,6 @@ fn random_work(seed: u64, steps: u64) -> Result<[u64; 3], String> {
         }
     };
     for step in 0..steps {
-        let mut armed_crash = false;
         if rng.n(6) == 0 && s.fs.hooks_pending() == 0 {
             let n = 1 + rng.n(8);
             s.fs.fail_nth_sync(Who::Writer, n);
@@ -1293,7 +1293,6 @@ fn random_work(seed: u64, steps: u64) -> Result<[u64; 3], String> {
         } else if rng.n(10) == 0 && s.fs.hooks_pending() == 0 {
             let (n, mode, x) = (1 + rng.n(6), rng.n(4), rng.n(u64::MAX) | 1);
             power_loss_before_sync(&s.fs, n, mode, x);
-            armed_crash = true;
             log.push(format!("power loss at sync {n}, mode {mode}"));
         }
         let crashes = s.fs.stats().crashes;
@@ -1406,7 +1405,9 @@ fn random_work(seed: u64, steps: u64) -> Result<[u64; 3], String> {
                 }
             }
         }
-        let crashed = armed_crash && s.fs.stats().crashes > crashes;
+        // A power loss armed earlier, in a writer open that made fewer
+        // syncs, can fire here too: it is an end all the same.
+        let crashed = s.fs.stats().crashes > crashes;
         if crashed {
             drop(s.w.take());
             log.push("the power failed".into());

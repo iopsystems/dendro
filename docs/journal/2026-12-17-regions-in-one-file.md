@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-17
-updated: 2026-12-22
+updated: 2026-12-31
 ---
 
 # v6 as fixed regions inside one file
@@ -4822,8 +4822,10 @@ by hand and reverted; none is a `Mutation` variant.
     synced one landed (see Open questions). (Corrected in the fifth
     round: both get their header block's end, so that reason no longer
     applies; still no test reaches the second case. The list also missed
-    a third: the head header of an earlier failed attempt of a change in
-    progress, which holds no records.) `regions_section` now has a
+    a third: the head header of an earlier failed attempt of a change, in
+    progress or completed before its position was freed, which holds no
+    records. Corrected 2026-12-31: this said only "of a change in
+    progress".) `regions_section` now has a
     debug assertion that every region in use but the head has an `end`;
     `cargo test --all-features --no-fail-fast` passes with it (1055
     tests).
@@ -4923,8 +4925,10 @@ reproduced, and that the `Leave` arm of a region change had no test.
   the catalog names is checked through its reference, and `region_stats`
   counts the region as its header block until it is freed. The regions
   this covers are a cold region opened after the newest `Index`, the
-  head header of an earlier failed attempt of a change in progress, and
-  a region freed before the newest `Index` whose tombstone did not last.
+  head header of an earlier failed attempt of a change, in progress or
+  completed before its position was freed (corrected 2026-12-31: this
+  said only "of a change in progress"), and a region freed before the
+  newest `Index` whose tombstone did not last.
   Tests: sim `a_kill_after_a_failed_index_sync_then_a_power_loss_in_the_open`
   and `a_kill_in_an_index_then_a_failed_open_then_a_power_loss_in_the_next`,
   each red at the fourth round's code. Each asserts that it ran a
@@ -4938,8 +4942,9 @@ reproduced, and that the `Leave` arm of a region change had no test.
   step 2, `rewrite_tail`), and a failed sync fails the open; with a
   change in progress a reader cuts the base's log at the in-progress
   header's `prev_end` (§R5 step 3), a synced point. The parts that
-  `Index` names were synced before it. A header's `prev_end` was a synced point of its predecessor when the
-  writer wrote it, whether or not that header is durable: a writer
+  `Index` names were synced before it. A header's `prev_end` was a
+  synced point of its predecessor when the writer wrote it, whether or
+  not that header is durable: a writer
   leaves a region after a failed sync with bytes unsynced in it, so a
   later sync there does not cover a dropped page. The `prev` of a change
   in progress is that header's, the same kind of value. `high_seq` and
@@ -4964,14 +4969,22 @@ reproduced, and that the `Leave` arm of a region change had no test.
   set the flag. It may, on success: `prepare_parts` returns `Ok` after a
   failed full sync before a free of a closed cold region. When it
   returns the sync's error, the arm is left and the flag acts on the
-  next attempt. The comment now says both.
+  next attempt. The comment now says both. (Corrected 2026-12-31: not
+  in this arm. A change is owed there, and `free_unkept_cold` returns
+  before any sync when one is, so `prepare_parts` runs no full sync and
+  on success the flag is as it was. Only a failed sync whose error it
+  returns can set the flag, for the next attempt. The comment says
+  that now.)
 - *The random test that found the defect* is kept as the ignored
   `random_work_with_verify_after_every_end`: random commits, drops,
   `Index`es and ends, with failed calls and syncs and power losses
   inside an operation or a writer open, and a reader and `verify` after
   every end before any writer open. Its doc comment gives the command.
   It passes seeds 260..310 at this round's code and fails seeds 266 and
-  283 with `records_end` put back.
+  283 with `records_end` put back. (Added 2026-12-31: the test has since
+  changed what a seed does. With the same defect put back, seed 283
+  alone fails in that range at the default 120 steps, and 283 and 292 at
+  240.)
 
 **Counts at this round's code.** `cargo test --all-features
 --no-fail-fast` passes 1058 tests (14 ignored).
@@ -5013,7 +5026,11 @@ safe in every order of loss.
 
 No test distinguishes the sync of the zeros: every later sync of the
 file that returns covers them too, so a test sees the zeros durable by
-the time anything it checks is. It stays because the zeros must be
+the time anything it checks is. (Corrected 2026-12-31: that reason is
+incomplete. With no change in progress, the open's rewrite of the tail
+syncs before any `seq` is issued, and that sync covers the zeros; no
+test has a power loss in an open that completes a change in progress
+beside a position held in part.) It stays because the zeros must be
 durable before the open issues a `seq` or writes a growth: without the
 sync, a power loss before the next sync that returns may keep a later
 header with a reissued `seq` and a length change over the position, and
@@ -5080,7 +5097,8 @@ its header), in which a reader's 3 segments become 2 both without
 is the one that holds the zeros before the first `seq`. The shared
 helper also asserts that each crash pick reached its state: after the
 first power loss the file ends 4,096 bytes into a position whose block
-holds a header, and after the last the length covers the position and
+is not all zeros (corrected 2026-12-31: this said "holds a header",
+which the helper does not check), and after the last the length covers the position and
 the change's header did not land.
 
 **The journal's fifth round** said `high_seq` and `head_seq` were maxima
@@ -5299,8 +5317,11 @@ not lower the clip (`a_later_caller_carry_with_a_lower_through_ts_keeps_the_clip
 in `catalog.rs`, red with `below_ts = Some(clip)`); the cold region's
 `end` put back when a `Blobs` record's sync fails
 (`a_failed_blobs_sync_leaves_the_cold_regions_end`, red with
-`r.ends.extend(before)` removed; a failed write does not reach the
-case, since `end` moves only after a write returns); the blobs-to-name
+`r.ends.extend(before)` removed; a failed write reaches it only when an
+earlier record of the same move was written (corrected 2026-12-31: this
+said a failed write does not reach the case, since `end` moves only
+after a write returns, which is false for a move of two or more `Blobs`
+records)); the blobs-to-name
 hold cleared on that path (`a_failed_blobs_write_keeps_no_region_for_blobs_to_name`,
 red with `r.to_name.clear()` removed); a failed `MoveBlobs` commit
 closes its cold region (`a_failed_move_commit_closes_its_cold_region`,
@@ -5352,4 +5373,6 @@ release build: `random_cleaning_with_readers` over seeds 1..301 in each
 crash mode (17708 moves, 9202 caller carries and 5903 document carries
 returned; 797 held views read as evicted; 11 synced reads met the
 lost-marker defect above), and both full crash sweeps (13689 power
-losses in the first, 4914 of them after a failed move).
+losses in the first, and 4914 runs with a failed move; corrected
+2026-12-31: this said 4914 of the power losses came after a failed
+move, but the count includes runs in which no power loss happened).
