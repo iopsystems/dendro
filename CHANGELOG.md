@@ -156,13 +156,17 @@ prerelease, but does not publish to crates.io.
   head and a cold region. A cleaned region is freed once no `Index` in the
   head region's log names it, usually at the next region change. A
   failed write or sync ends the pass; a cleaning that is refused (rows of
-  one name that do not fit one commit, a document revision that cannot be
-  restated, a row or body that does not match its CRC) leaves in the
-  region the items that no earlier step of that cleaning moved, and later
-  passes do not choose it again until its live bytes change; after a read
-  that fails, until the next region change. A cleaning's failures do not
-  stop the writer, and no pass runs while the next `Index` does not fit
-  an empty region. The writer frees a left head region or cold region that nothing
+  one stream or name that do not fit one commit, refused before any is
+  read; a document revision that cannot be restated; a row or body that
+  does not match its CRC) leaves in the region the items that no earlier
+  step of that cleaning moved, and later passes do not choose it again
+  until its live bytes change; after a read that fails, until the next
+  region change. A cleaning's failures are counted apart from the
+  caller's and never stop the writer; no pass runs while they pass the
+  cap's limit within an hour, after a failed pass on a full volume until
+  the next region change, or while the next `Index` does not fit an
+  empty region. Carries are grouped into commits of at most 4 MiB or half
+  a region. The writer frees a left head region or cold region that nothing
   keeps while it runs, as well as at a writer open and after a failed
   header; a punch queued for a region is dropped when its position is
   freed or reused. A `MoveBlobs` whose commit would not fit is refused
