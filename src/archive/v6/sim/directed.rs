@@ -1270,6 +1270,9 @@ fn one_seq_in_use_at_two_positions_in_xfs_mode() {
 /// first sync after the file has grown, keeping the length change and not
 /// the header. The commit must still read. Red without
 /// `clear_partial_header`, and with it called after the open's change.
+/// The zeros are written and synced before the open issues any `seq`, so
+/// the old header is gone before the open's own change grows the file
+/// over it.
 #[cfg(feature = "write")]
 #[test]
 fn the_opens_own_change_into_a_position_held_in_part_keeps_what_a_reader_saw() {

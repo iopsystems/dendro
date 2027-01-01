@@ -786,8 +786,7 @@ fn a_followers_stream_is_the_same_with_and_without_the_operations() {
 
 /// A follower that resumes gets the same frames from a file whose
 /// segments were moved and whose caller rows were carried since it left
-/// as from one where they were not, and a synced read of a `MoveBlobs`
-/// that is not yet marked as synced reads the earlier copy.
+/// as from one where they were not.
 #[test]
 fn a_resumed_followers_stream_is_the_same_after_the_operations() {
     use crate::replicate::{ArchivePublisher, Subscriber};

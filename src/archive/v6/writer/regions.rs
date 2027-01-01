@@ -249,8 +249,9 @@ impl Live {
         }
     }
 
-    /// Stop counting those of `records` that hold nothing live: the
-    /// `MoveBlobs` that was to name them was not kept.
+    /// Stop counting those of `records` that hold nothing live: after a
+    /// `MoveBlobs` that failed, or one that names a later copy of the same
+    /// blob.
     #[cfg_attr(
         not(all(any(test, feature = "test-support"), feature = "write")),
         allow(dead_code)
@@ -790,8 +791,9 @@ impl Regions {
                     // Every region in use but the head has its `end`: a
                     // left head region from its successor's header or an
                     // `Index`, a cold region from its header and parts,
-                    // and one a writer open finds unlisted from its
-                    // records.
+                    // and one a writer open finds unlisted its header
+                    // block's end, or the end of the last record the
+                    // catalog names there when that is further (§R3).
                     let e = self.ends.get(&r.seq).copied();
                     debug_assert!(
                         e.is_some(),
@@ -1845,10 +1847,11 @@ impl LogWriter {
             }
             Some(Pending::Leave { .. }) => {
                 self.prepare_parts()?;
-                // `abandoned` as it is now: a full sync before a free in
-                // `prepare_parts` that failed, though it returned
-                // success, may have set it. A failed sync whose error
-                // `prepare_parts` returns sets it for the next attempt.
+                // `prepare_parts` runs no full sync while a change is
+                // owed (`free_unkept_cold` returns first), so on success
+                // the flag is as it was. A failed sync whose error it
+                // returns can set the flag, and the next attempt reads it
+                // here.
                 let abandoned = self.rg().leaving_abandoned();
                 (self.fresh_prev(abandoned), Rule::LowestFree)
             }
@@ -2106,6 +2109,19 @@ impl LogWriter {
     /// writer open deferred (§R6.3, "Held positions"; §R6.4): a tombstone
     /// for each, a full sync, then a punch of all but its first block
     /// (§R7.3).
+    ///
+    /// No full sync runs before the tombstones, as one does in
+    /// `free_unkept_cold`. The one caller, [`Self::complete_change`], runs
+    /// after the sync of the change's `Index` returned
+    /// ([`Self::write_change_index`], `Durability::Commit`: `F_BARRIERFSYNC`
+    /// on macOS, the same call as a full sync elsewhere). That sync orders
+    /// the commits that made these regions free before every write issued
+    /// after it, whichever handle wrote them: each one's own sync returned,
+    /// or the writer open wrote it again and synced it (`rewrite_tail`).
+    /// (Not on a macOS filesystem that refuses both sync calls, FORMAT-v6
+    /// §7.) So no tombstone here reaches the disk before them, which is
+    /// what §R7.2 and §R7.3 ask of §7's full sync. The full sync
+    /// in [`Self::free_positions`] then comes before any punch.
     fn free_held(&mut self) {
         let mut to_free: Vec<u32> = std::mem::take(&mut self.rg_mut().held)
             .into_iter()
@@ -2201,7 +2217,12 @@ impl LogWriter {
 
     // ---- sync and close ----
 
-    /// [`LogWriter::sync_if_due`] in a region file.
+    /// [`LogWriter::sync_if_due`] in a region file. It does not check
+    /// whether the writer stopped at the cap (§R6.3), as
+    /// [`Self::region_commit`], [`Self::region_write_index`] and
+    /// [`Self::region_change`] do: a stopped writer can still write an
+    /// owed marker here when no change is owed, run a full sync, and issue
+    /// the tail punches queued before it stopped.
     pub(super) fn region_sync_if_due(&mut self) -> Result<()> {
         if self.sync_markers && self.marker_due && self.rg().pending.is_none() {
             let _ = self.region_write_marker();
@@ -2521,10 +2542,12 @@ impl LogWriter {
         }
         // A region in use that the newest `Index` does not list and no
         // later header names: a cold region opened after that `Index` (an
-        // attempt whose `Index` failed or was lost), the head header of an
-        // earlier failed attempt of a change in progress, or a region
-        // freed before that `Index` whose tombstone did not last, its
-        // successor's gone. Its `end` is its header block's end, whatever
+        // attempt whose `Index` failed or was lost), or one whose header's
+        // own sync failed before it (a held position, which no `Index`
+        // lists), the head header of an earlier failed attempt of a
+        // change, in progress or completed before its position was freed,
+        // or a region freed before that `Index` whose tombstone did not
+        // last, its successor's gone. Its `end` is its header block's end, whatever
         // records read there (§R3): they may be pages a failed sync
         // dropped, still in the page cache (§R6.4). The next `Index` lists
         // it until it is freed.
