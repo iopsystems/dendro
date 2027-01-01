@@ -7,18 +7,26 @@
 //! A cleaned victim *waits*: it is freed by §R7.2 and §R7.3, usually at the
 //! next region change, once no `Index` in the base's log names it
 //! ([`LogWriter::free_unkept_cold`]). A cleaning stops when one of its
-//! writes or syncs fails, and the pass ends with it. A call that is
-//! refused (what it would write does not fit, or what it reads does not
-//! match its CRC) leaves the victim uncleaned for the rest of the pass,
-//! and for later passes until its live-byte count changes; a read that
-//! fails leaves it until the next region change. The pass goes on with the
-//! next candidate.
+//! writes or syncs fails, or before its next call when a write after an
+//! earlier call's synced commit failed and left a change owed; the pass
+//! ends with it. A call that is refused (what it would write does not
+//! fit, or what it reads does not match its CRC) leaves the victim
+//! uncleaned for the rest of the pass, and for later passes until both
+//! its live-byte count and the head region have changed; a read that
+//! fails leaves it until the head region changes. The pass goes on with
+//! the next candidate.
+//!
+//! A cleaning holds in memory at most one commit's group of operations
+//! ([`LogWriter::carry_limit`], at most 4 MiB or half a region) and the
+//! one operation being read, which is at most an empty region's room, or,
+//! in step 3, at most 4 MiB or half a region of blobs, or one blob alone
+//! when larger.
 
 #![cfg_attr(not(all(test, feature = "write")), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{trace, LogWriter, Mutation, Pending, Regions, Role, HEADER_BLOCK};
+use super::{trace, LogWriter, Mutation, Pending, Regions, Role, HEADER_BLOCK, MARKER_LEN};
 use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::ops::{CarryRowOp, Op, MOVE_DATA, MOVE_INDEX};
 use crate::archive::v6::region::{seq_of, Mapped};
@@ -30,6 +38,11 @@ pub(crate) const CLEAN_F: (u64, u64) = (6, 5);
 /// The most bytes in one commit of a cleaning's carries, besides half a
 /// region (§R7.4 step 2); one stream's carry alone may be larger.
 const CARRY_COMMIT_MAX: u64 = 4 << 20;
+
+/// What a cleaning's group of carries leaves beside the newest `Index`
+/// and a marker, in an empty region, for the framing and meta that
+/// [`carry_len`] does not count.
+const CARRY_SLACK: u64 = 4 << 10;
 
 /// What one `MoveBlobs` entry adds to its commit (§R7.8): ids, `seq`,
 /// `which` and a `ref`. The cleaner splits a victim's blobs over calls of
@@ -142,8 +155,9 @@ pub(crate) struct CleanState {
     /// (§R7.4, *waits*). A region freed and used again has a new `seq`.
     cleaned: BTreeSet<u64>,
     /// The regions whose cleaning a call refused, by `seq`, with their
-    /// live-byte count then: not chosen again until it changes.
-    refused: BTreeMap<u64, u64>,
+    /// live-byte count and the head region's `seq` then: not chosen again
+    /// until both have changed.
+    refused: BTreeMap<u64, (u64, u64)>,
     /// The regions whose cleaning met a read that failed, by `seq`, with
     /// the head region's `seq` then: not chosen again until the head region
     /// changes.
@@ -151,6 +165,9 @@ pub(crate) struct CleanState {
     /// The head region's `seq` when a pass last ended on a failure with the
     /// volume full: no pass runs until the head region changes.
     full_at: Option<u64>,
+    /// A growth of the file failed in the present pass: a pass that ends
+    /// on a failure then pauses as on a full volume.
+    pub(super) growth_failed: bool,
     /// §R7.7: victims cleaned, and the live bytes they held when chosen
     /// less what they held after.
     pub(super) cleanings: u64,
@@ -162,6 +179,9 @@ pub(crate) struct CleanState {
     pub(super) last: Option<LastPass>,
     /// The most victims any pass has had.
     pub(super) most_victims: u64,
+    /// A test's limit on a group of carries, in place of
+    /// [`LogWriter::carry_limit`].
+    pub(super) carry_limit_for_test: Option<u64>,
     /// The step a cleaning is at, and the step and error of the last
     /// cleaning that stopped on a failure, for tests.
     step: &'static str,
@@ -182,6 +202,8 @@ impl CleanState {
             refused: BTreeMap::new(),
             unread: BTreeMap::new(),
             full_at: None,
+            growth_failed: false,
+            carry_limit_for_test: None,
             cleanings: 0,
             bytes_cleaned: 0,
             passes: 0,
@@ -207,7 +229,15 @@ enum Stop {
     Unread(Error),
 }
 
-/// The bytes a carry of step 4 adds to its commit, about: its rows or body,
+/// A group of step 2's or step 4's operations not yet committed, and the
+/// bytes they add to the commit, about.
+#[derive(Default)]
+struct Group {
+    ops: Vec<Op<Vec<u8>>>,
+    bytes: u64,
+}
+
+/// The bytes a carry of step 2 or 4 adds to its commit, about: its rows or body,
 /// and their meta.
 fn carry_len(op: &Op<Vec<u8>>) -> u64 {
     match op {
@@ -215,6 +245,9 @@ fn carry_len(op: &Op<Vec<u8>>) -> u64 {
             64 + name.len() as u64 + rows.iter().map(|(_, b)| b.len() as u64 + 24).sum::<u64>()
         }
         Op::CarryDocument { uuid, body } => 64 + uuid.len() as u64 + body.len() as u64,
+        Op::CarryRows { rows, .. } => {
+            64 + rows.iter().map(|r| r.row.len() as u64 + 32).sum::<u64>()
+        }
         _ => 64,
     }
 }
@@ -262,7 +295,30 @@ impl Regions {
     /// Whether region `seq` was left because a read failed while the
     /// present head region was the head.
     fn unread(&self, seq: u64) -> bool {
+        if self.mutated(Mutation::UnreadForGood) {
+            return self.clean.unread.contains_key(&seq);
+        }
         self.clean.unread.get(&seq) == Some(&self.head_in_use().seq)
+    }
+
+    /// Whether region `seq`, with `live` live bytes, is left because a
+    /// call refused its cleaning: until both its live-byte count and the
+    /// head region have changed. A refusal can come after large reads (a
+    /// row that does not match its CRC, after the rows before it), and a
+    /// count that changes at every commit would repeat them at every
+    /// commit; a refusal that more bytes are needed for can end once
+    /// retention removes some.
+    fn refused_now(&self, seq: u64, live: u64) -> bool {
+        if self.mutated(Mutation::RefusedRetriedEveryPass)
+            || self.mutated(Mutation::RefusedChosenAgain)
+        {
+            return false;
+        }
+        self.clean.refused.get(&seq).is_some_and(|&(count, head)| {
+            count == live
+                || (head == self.head_in_use().seq
+                    && !self.mutated(Mutation::RefusedRetriedOnCount))
+        })
     }
 
     fn live_in(&self, seq: u64) -> u64 {
@@ -328,8 +384,8 @@ impl Regions {
     /// region whose live bytes are at most half of [`Self::cleanable`],
     /// that does not wait, that no read failed in under this head region,
     /// that holds no blob or part still to name, that no step has left
-    /// uncleaned in this pass (`left`), whose cleaning was not refused at
-    /// its present live-byte count, and that was in use when the pass
+    /// uncleaned in this pass (`left`), that is not left by an earlier
+    /// refusal ([`Self::refused_now`]), and that was in use when the pass
     /// began (`at_start`): a region the pass itself closed holds copies it
     /// has just written, and choosing it would let a pass chase its own
     /// copies from region to region.
@@ -348,9 +404,7 @@ impl Regions {
                     && !self.unread(seq)
                     && !self.holds_to_name(seq)
                     && (!left.contains(&seq) || self.mutated(Mutation::RefusedChosenAgain))
-                    && (self.mutated(Mutation::RefusedRetriedEveryPass)
-                        || self.mutated(Mutation::RefusedChosenAgain)
-                        || self.clean.refused.get(&seq) != Some(&live))
+                    && !self.refused_now(seq, live)
             })
             .map(|(_, seq)| (self.live_in(seq), seq))
             .min()
@@ -374,7 +428,7 @@ impl Regions {
                 at_start.contains(&seq)
                     && !self.waits(seq)
                     && !left.contains(&seq)
-                    && !self.clean.refused.contains_key(&seq)
+                    && !self.refused_now(seq, self.live_in(seq))
                     && !self.unread(seq)
                     && !self.holds_to_name(seq)
             })
@@ -393,8 +447,8 @@ impl Regions {
 
     /// The figures §R7.5 leaves out of its bound, and the regions that
     /// wait (§R7.7): `(waiting, uncleanable, stream_records)`, where
-    /// `uncleanable` are closed regions whose cleaning was refused at
-    /// their present count, and `stream_records` the closed regions that
+    /// `uncleanable` are closed regions left by a refusal or a failed
+    /// read, and `stream_records` the closed regions that
     /// hold a stream's `rows_from` record, or its `carry` record with no
     /// live row of it, which cleaning does not restate (§R7.4 step 6).
     pub(super) fn outside_bound(
@@ -419,7 +473,7 @@ impl Regions {
             if self.waits(seq) {
                 out.0 += 1;
             }
-            if self.clean.refused.get(&seq) == Some(&self.live_in(seq)) || self.unread(seq) {
+            if self.refused_now(seq, self.live_in(seq)) || self.unread(seq) {
                 out.1 += 1;
             }
             if stream_seqs.contains(&seq) {
@@ -445,7 +499,12 @@ impl LogWriter {
         }
         // §R7.4: on a full volume each pass would fail again, and take
         // another region or position.
-        if r.clean.full_at == Some(r.head_in_use().seq) && !r.mutated(Mutation::CleanOnFullVolume) {
+        let paused = if r.mutated(Mutation::CleanPausedForGood) {
+            r.clean.full_at.is_some()
+        } else {
+            r.clean.full_at == Some(r.head_in_use().seq)
+        };
+        if paused && !r.mutated(Mutation::CleanOnFullVolume) {
             return;
         }
         let head_end = self.end_file();
@@ -460,7 +519,9 @@ impl LogWriter {
         let r = self.rg();
         let victims_max = r.in_use.len() as u64;
         let at_start: BTreeSet<u64> = r.in_use.values().map(|u| u.seq).collect();
-        self.rg_mut().clean.running = true;
+        let r = self.rg_mut();
+        r.clean.running = true;
+        r.clean.growth_failed = false;
         let mut left = BTreeSet::new();
         let mut victims = 0u64;
         let end = loop {
@@ -509,7 +570,8 @@ impl LogWriter {
                 }
                 Err(Stop::Refused(e)) => {
                     r.clean.bytes_cleaned += before.saturating_sub(after);
-                    r.clean.refused.insert(v, after);
+                    let head = r.head_in_use().seq;
+                    r.clean.refused.insert(v, (after, head));
                     left.insert(v);
                     note(CleanNote::Refused);
                     trace(|| format!("clean: seq {v} left uncleaned: {e}"));
@@ -537,7 +599,10 @@ impl LogWriter {
         };
         let head_end = self.end_file();
         let r = self.rg_mut();
-        if end == PassEnd::Failed && r.enospc {
+        // A pass that ended on a failed growth, whatever its error
+        // (`EFBIG`, a quota), would meet it again at each commit.
+        let grew = r.clean.growth_failed && !r.mutated(Mutation::GrowthFailureNoPause);
+        if end == PassEnd::Failed && (r.enospc || grew) {
             r.clean.full_at = Some(r.head_in_use().seq);
         }
         r.clean.passes += 1;
@@ -562,6 +627,9 @@ impl LogWriter {
         // Free what nothing keeps now: a victim no `Index` in the base's
         // log names, and cold regions a cleaning closed. A failure here
         // counts as the pass's (`count_failure`).
+        if self.rg().mutated(Mutation::FinalFreesAreCallers) {
+            self.rg_mut().clean.running = false;
+        }
         if victims > 0 {
             self.free_unkept_cold();
         }
@@ -573,57 +641,113 @@ impl LogWriter {
         // Step 1: the victim is never the base, and the base's opening
         // `Index`, synced when it became the base, is after it: an `Index`
         // after a head victim is always durable here, and none is written.
+        //
+        // The refusals known before a row is read: a document revision
+        // `CarryDocument` cannot restate, and a stream's or name's carry
+        // that does not fit an empty region. A name's size is found from
+        // the framing and meta of its runs; no row is read.
+        self.rg_mut().clean.step = "check";
         self.refuse_restated_twice(v).map_err(Stop::Refused)?;
-        // Step 2: its live WAL rows.
-        self.rg_mut().clean.step = "rows";
-        let groups = self.carry_groups(v).map_err(|e| self.read_stop(e))?;
-        for g in groups {
-            self.region_commit(&g).map_err(|e| self.stop(e))?;
+        if !self.rg().mutated(Mutation::FitCheckedWhileReading) {
+            self.check_carries_fit(v).map_err(|e| self.read_stop(e))?;
         }
+        let mut first_stop = None;
+        let mut group = Group::default();
+        // Step 2: its live WAL rows, one operation read at a time, grouped
+        // into commits.
+        self.rg_mut().clean.step = "rows";
+        let streams = self.streams_in(v);
+        if self.rg().mutated(Mutation::GroupsBuiltFirst) {
+            let ops: Vec<_> = streams
+                .iter()
+                .map(|&(s, st, t)| self.stream_op(s, st, t))
+                .collect();
+            for op in ops {
+                self.carry_one(op, &mut group, &mut first_stop)?;
+            }
+        } else {
+            for (s, st, t) in streams {
+                let op = self.stream_op(s, st, t);
+                self.carry_one(op, &mut group, &mut first_stop)?;
+            }
+        }
+        self.carry_flush(&mut group, &mut first_stop)?;
         // Step 3: its segment blobs, oldest `last_ts` first, over as many
-        // `MoveBlobs` as their commits need.
+        // `MoveBlobs` as their commits need, each of at most a commit's
+        // worth of entries and 4 MiB or half a region of blobs (one blob
+        // alone when larger).
         self.rg_mut().clean.step = "blobs";
-        let blobs = self.blobs_in(v);
-        let per_call = (self.carry_limit() / MOVE_ENTRY).max(1) as usize;
-        for chunk in blobs.chunks(per_call) {
-            let items = self.read_blobs(chunk).map_err(|e| self.read_stop(e))?;
-            self.move_read_blobs(chunk, items)
-                .map_err(|e| self.stop(e))?;
+        let per_call = (self.carry_limit() / MOVE_ENTRY).max(1);
+        let per_bytes = CARRY_COMMIT_MAX.min(self.rg().region_bytes / 2);
+        let mut chunks: Vec<Vec<(u32, u32, u64, u8)>> = Vec::new();
+        let (mut n, mut bytes) = (0u64, 0u64);
+        for (b, len) in self.blobs_in(v) {
+            match chunks.last_mut() {
+                Some(c) if n < per_call && bytes + len <= per_bytes => {
+                    c.push(b);
+                    n += 1;
+                    bytes += len;
+                }
+                _ => {
+                    chunks.push(vec![b]);
+                    (n, bytes) = (1, len);
+                }
+            }
+        }
+        for chunk in chunks {
+            let items = match self.read_blobs(&chunk) {
+                Ok(items) => items,
+                Err(e) => {
+                    first_stop.get_or_insert(self.read_stop(e));
+                    continue;
+                }
+            };
+            self.owed()?;
+            if let Err(e) = self.move_read_blobs(&chunk, items) {
+                match self.stop(e) {
+                    Stop::Failed(e) => return Err(Stop::Failed(e)),
+                    stop => {
+                        first_stop.get_or_insert(stop);
+                    }
+                }
+            }
         }
         // Step 4: its caller rows, a `CarryCallerRows` for each name, and
         // its documents, a `CarryDocument` for each revision, grouped into
-        // commits as step 2's are. An item that is refused or not read is
+        // commits as step 2's are, the caller rows' first and the
+        // documents' after them. An item that is refused or not read is
         // left, the others are still moved, and the victim is left
         // uncleaned after them.
         self.rg_mut().clean.step = "caller rows";
-        let mut first_stop = None;
-        let mut ops = Vec::new();
-        for (source_id, name, through) in self.caller_names_in(v) {
-            match self.caller_rows_op(source_id, &name, through) {
-                Ok(op) => ops.push(op),
-                Err(e) => {
-                    first_stop.get_or_insert(self.read_stop(e));
-                }
+        let names = self.caller_names_in(v);
+        if self.rg().mutated(Mutation::GroupsBuiltFirst) {
+            let ops: Vec<_> = names
+                .iter()
+                .map(|(s, name, t)| self.caller_rows_op(*s, name, *t))
+                .collect();
+            for op in ops {
+                self.carry_one(op, &mut group, &mut first_stop)?;
+            }
+        } else {
+            for (s, name, t) in names {
+                let op = self.caller_rows_op(s, &name, t);
+                self.carry_one(op, &mut group, &mut first_stop)?;
             }
         }
-        self.carry_grouped(ops)?;
+        self.carry_flush(&mut group, &mut first_stop)?;
         self.rg_mut().clean.step = "documents";
-        let mut ops = Vec::new();
         for uuid in self.documents_in(v) {
-            match self.document_op(&uuid) {
-                Ok(op) => ops.push(op),
-                Err(e) => {
-                    first_stop.get_or_insert(self.read_stop(e));
-                }
-            }
+            let op = self.document_op(&uuid);
+            self.carry_one(op, &mut group, &mut first_stop)?;
         }
-        self.carry_grouped(ops)?;
+        self.carry_flush(&mut group, &mut first_stop)?;
         if let Some(stop) = first_stop {
             return Err(stop);
         }
         // Step 5: its parts that the newest `Index` names, written again
         // as new parts of their live entries, or stated inline, by the
         // next `Index`'s plan (§R3.1).
+        self.owed()?;
         let r = self.rg_mut();
         r.clean.step = "parts";
         let n = r.parts.len();
@@ -651,6 +775,105 @@ impl LogWriter {
         Ok(())
     }
 
+    /// Stop the cleaning before its next call when a change is owed: a
+    /// write after an earlier call's synced commit (its sync marker)
+    /// failed and left the head region. The commit returned, so the call
+    /// did not stop the cleaning; its next call would make the change and
+    /// go on, in a region this cleaning's failure consumed (§R7.4: a
+    /// cleaning stops at its first failed write or sync).
+    fn owed(&self) -> std::result::Result<(), Stop> {
+        let r = self.rg();
+        if (r.pending.is_some() || r.stopped.is_some()) && !r.mutated(Mutation::FailedMarkerGoesOn)
+        {
+            return Err(Stop::Failed(Error::Message(
+                "a write after an earlier commit of the cleaning failed".into(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Add step 2's or step 4's operation `op` to `group`, committing the
+    /// group first when `op` would take it past [`Self::carry_limit`], and
+    /// after when the group reaches it. An
+    /// operation that was refused or not read goes to `first` and is left
+    /// out.
+    fn carry_one(
+        &mut self,
+        op: Result<Op<Vec<u8>>>,
+        group: &mut Group,
+        first: &mut Option<Stop>,
+    ) -> std::result::Result<(), Stop> {
+        let op = match op {
+            Ok(op) => op,
+            Err(e) => {
+                first.get_or_insert(self.read_stop(e));
+                return Ok(());
+            }
+        };
+        let n = carry_len(&op);
+        let one_each = self.rg().mutated(Mutation::CarryOneCommitEach);
+        if !group.ops.is_empty() && (one_each || group.bytes + n > self.carry_limit()) {
+            self.carry_flush(group, first)?;
+        }
+        group.ops.push(op);
+        group.bytes += n;
+        // A full group is committed before the next operation is read.
+        if group.bytes >= self.carry_limit() && !self.rg().mutated(Mutation::GroupsBuiltFirst) {
+            self.carry_flush(group, first)?;
+        }
+        Ok(())
+    }
+
+    /// Commit `group`. A group that is refused is tried one operation at a
+    /// time, so that one that does not fit does not hold back the others;
+    /// each refused operation goes to `first`. A failed write or sync
+    /// stops the cleaning.
+    fn carry_flush(
+        &mut self,
+        group: &mut Group,
+        first: &mut Option<Stop>,
+    ) -> std::result::Result<(), Stop> {
+        let ops = std::mem::take(&mut group.ops);
+        group.bytes = 0;
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.owed()?;
+        let Err(e) = self.region_commit(&ops) else {
+            return Ok(());
+        };
+        match self.stop(e) {
+            Stop::Refused(e) if ops.len() > 1 => {
+                if self.rg().mutated(Mutation::RefusedGroupSkipsRest) {
+                    return Err(Stop::Refused(e));
+                }
+                trace(|| {
+                    format!(
+                        "clean: a group of {} refused ({e}), one at a time",
+                        ops.len()
+                    )
+                });
+                for op in ops {
+                    self.owed()?;
+                    if let Err(e) = self.region_commit(std::slice::from_ref(&op)) {
+                        match self.stop(e) {
+                            Stop::Failed(e) => return Err(Stop::Failed(e)),
+                            stop => {
+                                first.get_or_insert(stop);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Stop::Failed(e) => Err(Stop::Failed(e)),
+            stop => {
+                first.get_or_insert(stop);
+                Ok(())
+            }
+        }
+    }
+
     /// A call's error as a cleaning's stop: a failed write or sync (an I/O
     /// error, or a change now owed) ends the pass; any other is a refusal
     /// with nothing of the call written.
@@ -662,7 +885,9 @@ impl LogWriter {
     /// the head region.
     fn stop(&mut self, e: Error) -> Stop {
         let r = self.rg_mut();
-        if matches!(r.pending, Some(Pending::Leave { abandoned: false })) {
+        if matches!(r.pending, Some(Pending::Leave { abandoned: false }))
+            && !r.mutated(Mutation::StopLeavesChangeOwed)
+        {
             r.pending = None;
         }
         if matches!(e, Error::Io { .. }) || r.pending.is_some() || r.stopped.is_some() {
@@ -670,29 +895,6 @@ impl LogWriter {
         } else {
             Stop::Refused(e)
         }
-    }
-
-    /// Commit step 4's operations `ops`, in groups of at most
-    /// [`Self::carry_limit`] bytes; one larger is a commit of its own.
-    fn carry_grouped(&mut self, ops: Vec<Op<Vec<u8>>>) -> std::result::Result<(), Stop> {
-        let limit = self.carry_limit();
-        let one_each = self.rg().mutated(Mutation::CarryOneCommitEach);
-        let mut group: Vec<Op<Vec<u8>>> = Vec::new();
-        let mut bytes = 0u64;
-        for op in ops {
-            let n = carry_len(&op);
-            if !group.is_empty() && (one_each || bytes + n > limit) {
-                let g = std::mem::take(&mut group);
-                self.region_commit(&g).map_err(|e| self.stop(e))?;
-                bytes = 0;
-            }
-            group.push(op);
-            bytes += n;
-        }
-        if !group.is_empty() {
-            self.region_commit(&group).map_err(|e| self.stop(e))?;
-        }
-        Ok(())
     }
 
     /// The stop of a call that only reads and checks, with nothing of it
@@ -707,13 +909,40 @@ impl LogWriter {
         }
     }
 
-    /// The most bytes in one commit of a cleaning (§R7.4 steps 2, 3 and 4):
-    /// 4 MiB or half a region, whichever is less.
-    fn carry_limit(&self) -> u64 {
-        if self.rg().mutated(Mutation::NoCarryLimit) {
+    /// The most bytes in one commit of a cleaning's group (§R7.4 steps 2,
+    /// 3 and 4): 4 MiB, half a region, or what an empty region holds beside
+    /// the newest `Index` and a marker, whichever is least. Without the
+    /// last, carries that each fit would be grouped into a commit that does
+    /// not, beside a large `Index`.
+    pub(super) fn carry_limit(&self) -> u64 {
+        let r = self.rg();
+        if r.mutated(Mutation::NoCarryLimit) {
             return u64::MAX;
         }
-        CARRY_COMMIT_MAX.min(self.rg().region_bytes / 2)
+        if let Some(l) = r.clean.carry_limit_for_test {
+            return l;
+        }
+        let limit = CARRY_COMMIT_MAX.min(r.region_bytes / 2);
+        if r.mutated(Mutation::GroupIgnoresIndexRoom) {
+            return limit;
+        }
+        let room = (r.region_bytes - HEADER_BLOCK)
+            .saturating_sub(r.last_index_len)
+            .saturating_sub(MARKER_LEN + CARRY_SLACK);
+        limit.min(room)
+    }
+
+    /// Refuse, before a row is read, a victim holding rows of a stream or
+    /// name whose carry does not fit an empty region (§R6.2). A name's
+    /// size comes from the framing and meta of its runs.
+    fn check_carries_fit(&self, v: u64) -> Result<()> {
+        for (s, st, through) in self.streams_in(v) {
+            self.check_commit_room(self.stream_need(s, st, through))?;
+        }
+        for (s, name, through) in self.caller_names_in(v) {
+            self.check_commit_room(self.caller_rows_need(s, &name, through)?)?;
+        }
+        Ok(())
     }
 
     /// Refuse, before anything is written, a victim holding the body of a
@@ -734,22 +963,11 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Step 2's `CarryRows`, grouped into commits: one operation per stream
-    /// with a live row in region `v`, through the newer of the stream's
-    /// newest row there and its previous carry's `through_ts`, restating
-    /// every live row of the stream at or below it, read and checked
-    /// against its CRC. Operations are grouped into commits of at most
-    /// [`Self::carry_limit`] bytes; one larger is a commit of its own.
-    fn carry_groups(&self, v: u64) -> Result<Vec<Vec<Op<Vec<u8>>>>> {
-        let r = self.rg();
-        let m = Mapped {
-            inner: &self.media,
-            space: &r.space,
-            check_headers: false,
-        };
-        let limit = self.carry_limit();
-        let mut groups: Vec<Vec<Op<Vec<u8>>>> = Vec::new();
-        let mut bytes = 0u64;
+    /// Step 2's streams: each stream with a live row in region `v`, and
+    /// its carry's `through_ts`, the newer of the stream's newest row there
+    /// and its previous carry's `through_ts`.
+    fn streams_in(&self, v: u64) -> Vec<(u32, u32, i64)> {
+        let mut out = Vec::new();
         for (&source_id, s) in &self.catalog.sources {
             for (&stream_id, st) in &s.streams {
                 let Some(newest) = st
@@ -762,74 +980,84 @@ impl LogWriter {
                     continue;
                 };
                 let through = st.carry.map_or(newest, |(_, t)| t.max(newest));
-                // Refused before a row is read when the rows alone do not
-                // fit: a stream's live rows can be many regions.
-                if !r.mutated(Mutation::CarryReadsBeforeFitCheck) {
-                    self.check_commit_room(
-                        st.live
-                            .range(..=through)
-                            .map(|(_, l)| u64::from(l.row.len) + 32)
-                            .sum(),
-                    )?;
-                }
-                let mut rows = Vec::new();
-                let mut op_bytes = 64u64;
-                for (&ts, l) in st.live.range(..=through) {
-                    let row = m
-                        .read_vec_at(l.row.offset, l.row.len as usize)
-                        .map_err(super::io(&self.path, "read a row to carry from"))?;
-                    if crc32c::crc32c(&row) != l.row.crc {
-                        return Err(super::corrupt(
-                            &self.path.display().to_string(),
-                            format!("a live row at {:#x} does not match its CRC", l.row.offset),
-                        ));
-                    }
-                    op_bytes += row.len() as u64 + 32;
-                    rows.push(CarryRowOp {
-                        ts,
-                        wall_offset: l.wall_offset,
-                        row,
-                    });
-                }
-                let op = Op::CarryRows {
-                    source_id,
-                    stream_id,
-                    through_ts: through,
-                    rows,
-                };
-                match groups.last_mut() {
-                    Some(g) if bytes + op_bytes <= limit => {
-                        g.push(op);
-                        bytes += op_bytes;
-                    }
-                    _ => {
-                        groups.push(vec![op]);
-                        bytes = op_bytes;
-                    }
-                }
+                out.push((source_id, stream_id, through));
             }
         }
-        Ok(groups)
+        out
+    }
+
+    /// The bytes a `CarryRows` of a stream through `through` adds to its
+    /// commit, about: each live row at or below it and 32 bytes of meta.
+    fn stream_need(&self, source_id: u32, stream_id: u32, through: i64) -> u64 {
+        self.catalog.sources[&source_id].streams[&stream_id]
+            .live
+            .range(..=through)
+            .map(|(_, l)| u64::from(l.row.len) + 32)
+            .sum()
+    }
+
+    /// Step 2's `CarryRows` of one stream: every live row of the stream at
+    /// or below `through`, read and checked against its CRC, refused
+    /// before a row is read when the rows alone do not fit.
+    fn stream_op(&self, source_id: u32, stream_id: u32, through: i64) -> Result<Op<Vec<u8>>> {
+        let r = self.rg();
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        if !r.mutated(Mutation::CarryReadsBeforeFitCheck) {
+            self.check_commit_room(self.stream_need(source_id, stream_id, through))?;
+        }
+        let st = &self.catalog.sources[&source_id].streams[&stream_id];
+        let mut rows = Vec::new();
+        for (&ts, l) in st.live.range(..=through) {
+            let row = m
+                .read_vec_at(l.row.offset, l.row.len as usize)
+                .map_err(super::io(&self.path, "read a row to carry from"))?;
+            if crc32c::crc32c(&row) != l.row.crc {
+                return Err(super::corrupt(
+                    &self.path.display().to_string(),
+                    format!("a live row at {:#x} does not match its CRC", l.row.offset),
+                ));
+            }
+            rows.push(CarryRowOp {
+                ts,
+                wall_offset: l.wall_offset,
+                row,
+            });
+        }
+        if r.mutated(Mutation::CarryReadsBeforeFitCheck) {
+            self.check_commit_room(self.stream_need(source_id, stream_id, through))?;
+        }
+        Ok(Op::CarryRows {
+            source_id,
+            stream_id,
+            through_ts: through,
+            rows,
+        })
     }
 
     /// Step 3's blobs: each segment blob in region `v`, data or caller
-    /// index, in order of the segment's `last_ts`.
-    fn blobs_in(&self, v: u64) -> Vec<(u32, u32, u64, u8)> {
+    /// index, in order of the segment's `last_ts`, with its length.
+    fn blobs_in(&self, v: u64) -> Vec<((u32, u32, u64, u8), u64)> {
         let mut out = Vec::new();
         for (&source_id, s) in &self.catalog.sources {
             for (&stream_id, st) in &s.streams {
                 for (&seq, g) in &st.segments {
                     if seq_of(g.data.offset) == v {
-                        out.push((g.last_ts, (source_id, stream_id, seq, MOVE_DATA)));
+                        let b = (source_id, stream_id, seq, MOVE_DATA);
+                        out.push((g.last_ts, b, u64::from(g.data.len)));
                     }
-                    if g.index.is_some_and(|i| seq_of(i.offset) == v) {
-                        out.push((g.last_ts, (source_id, stream_id, seq, MOVE_INDEX)));
+                    if let Some(i) = g.index.filter(|i| seq_of(i.offset) == v) {
+                        let b = (source_id, stream_id, seq, MOVE_INDEX);
+                        out.push((g.last_ts, b, u64::from(i.len)));
                     }
                 }
             }
         }
-        out.sort_by_key(|&(t, b)| (t, b));
-        out.into_iter().map(|(_, b)| b).collect()
+        out.sort_by_key(|&(t, b, _)| (t, b));
+        out.into_iter().map(|(_, b, len)| (b, len)).collect()
     }
 
     /// Step 4's caller names: each name with a run in region `v`, and the
@@ -897,6 +1125,29 @@ impl LogWriter {
         self.regions
             .as_deref()
             .map_or_else(Vec::new, |r| r.clean.cleaned.iter().copied().collect())
+    }
+
+    /// Write `b` at file offset `at`, past the writer: a test's damage.
+    #[cfg(test)]
+    pub(crate) fn overwrite_for_test(&self, at: u64, b: &[u8]) {
+        crate::archive::v6::sys::write_at(self.file(), &self.faults, b, at).unwrap();
+    }
+
+    /// The failures counted toward the cap (§R6.3) and cleaning's own
+    /// count (§R7.4) within the last hour.
+    pub(crate) fn failure_counts_for_test(&self) -> (usize, usize) {
+        let r = self.rg();
+        (r.counted.len(), r.clean_counted.len())
+    }
+
+    /// Limit a group of carries to `limit` bytes, whatever the room.
+    pub(crate) fn set_carry_limit_for_test(&mut self, limit: Option<u64>) {
+        self.rg_mut().clean.carry_limit_for_test = limit;
+    }
+
+    /// The number the next record of the log takes.
+    pub(crate) fn next_number_for_test(&self) -> u64 {
+        self.next_number
     }
 
     /// Turn this handle's cleaner on or off.

@@ -245,6 +245,11 @@ pub(crate) mod test_io {
         pub(crate) static WROTE: Cell<u64> = const { Cell::new(0) };
         pub(crate) static BAD_READS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
         pub(crate) static BAD_WRITES: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        /// While not 0: the first write of exactly this many bytes passes,
+        /// and every later one fails with `EIO` (a test sets it to a sync
+        /// marker's length to fail every marker after the first).
+        pub(crate) static FAIL_LEN_AFTER_ONE: Cell<u64> = const { Cell::new(0) };
+        static PASSED_ONE: Cell<bool> = const { Cell::new(false) };
         pub(crate) static NOSPC_FROM: Cell<u64> = const { Cell::new(u64::MAX) };
     }
 
@@ -254,6 +259,8 @@ pub(crate) mod test_io {
         BAD_READS.with(|b| b.borrow_mut().clear());
         BAD_WRITES.with(|b| b.set((0, 0)));
         NOSPC_FROM.with(|n| n.set(u64::MAX));
+        FAIL_LEN_AFTER_ONE.with(|n| n.set(0));
+        PASSED_ONE.with(|n| n.set(false));
     }
 
     pub(crate) fn on_read(at: u64, len: u64) -> std::io::Result<()> {
@@ -267,6 +274,12 @@ pub(crate) mod test_io {
     pub(crate) fn on_write(at: u64, len: u64) -> std::io::Result<()> {
         if at + len > NOSPC_FROM.with(Cell::get) {
             return Err(std::io::Error::from_raw_os_error(28));
+        }
+        if len != 0
+            && len == FAIL_LEN_AFTER_ONE.with(Cell::get)
+            && PASSED_ONE.with(|p| p.replace(true))
+        {
+            return Err(std::io::Error::from_raw_os_error(5));
         }
         let (lo, hi) = BAD_WRITES.with(Cell::get);
         if at < hi && at + len > lo {

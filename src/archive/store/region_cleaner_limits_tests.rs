@@ -553,3 +553,6 @@ fn no_cleaning_while_the_next_index_does_not_fit() {
     t.live_checks();
     verified(&t.path);
 }
+
+#[path = "region_cleaner_cost_tests.rs"]
+mod cost;

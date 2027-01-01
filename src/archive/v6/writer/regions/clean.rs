@@ -40,6 +40,12 @@ pub(super) struct ToMove {
     bytes: Vec<u8>,
 }
 
+/// The bytes a `CarryCallerRows` of the rows at `refs` adds to its commit,
+/// about: 24 bytes of meta a row, its `ts` and its `blob`, and the row.
+fn caller_need(refs: &[(i64, Ref)]) -> u64 {
+    refs.iter().map(|(_, at)| u64::from(at.len) + 24).sum()
+}
+
 /// The meta and body of a `Blobs` record holding `blobs` (§R2.6).
 fn blobs_record(blobs: &[&[u8]]) -> (Vec<u8>, Vec<u8>, Vec<Blob>) {
     let mut meta = Vec::new();
@@ -344,15 +350,23 @@ impl LogWriter {
         self.region_commit(&[op])
     }
 
-    /// The `CarryCallerRows` of [`Self::carry_caller_rows`], its rows read
-    /// and checked. Refused before a row is read when the rows alone do not
-    /// fit a commit.
-    pub(super) fn caller_rows_op(
+    /// The bytes a `CarryCallerRows` of `name` through `through_ts` adds to
+    /// its commit, about (24 bytes of meta a row: its `ts` and its `blob`),
+    /// found from the framing and meta of the name's runs, with no row
+    /// read.
+    pub(super) fn caller_rows_need(
         &self,
         source_id: u32,
         name: &str,
         through_ts: i64,
-    ) -> Result<Op<Vec<u8>>> {
+    ) -> Result<u64> {
+        Ok(caller_need(&self.caller_refs(source_id, name, through_ts)?))
+    }
+
+    /// The place of each live caller row of `name` at or below
+    /// `through_ts` that a read returns, from the framing and meta of the
+    /// name's runs.
+    fn caller_refs(&self, source_id: u32, name: &str, through_ts: i64) -> Result<Vec<(i64, Ref)>> {
         let runs = self
             .catalog
             .sources
@@ -401,8 +415,27 @@ impl LogWriter {
                 refs.push((*ts, b.at(f.body_start())));
             }
         }
-        // 24 bytes of meta a row: its `ts` and its `blob`.
-        let need = refs.iter().map(|(_, at)| u64::from(at.len) + 24).sum();
+        Ok(refs)
+    }
+
+    /// The `CarryCallerRows` of [`Self::carry_caller_rows`], its rows read
+    /// and checked. Refused before a row is read when the rows alone do not
+    /// fit a commit.
+    pub(super) fn caller_rows_op(
+        &self,
+        source_id: u32,
+        name: &str,
+        through_ts: i64,
+    ) -> Result<Op<Vec<u8>>> {
+        let refs = self.caller_refs(source_id, name, through_ts)?;
+        let what = self.path.display().to_string();
+        let r = self.rg();
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let need = caller_need(&refs);
         if !self.rg().mutated(Mutation::CarryReadsBeforeFitCheck) {
             self.check_commit_room(need)?;
         }

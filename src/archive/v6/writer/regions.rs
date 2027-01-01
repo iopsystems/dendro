@@ -650,6 +650,38 @@ pub(crate) enum Mutation {
     CarryOneCommitEach,
     /// A cleaning's carries are grouped into commits of any size.
     NoCarryLimit,
+    /// A cleaning makes its next call though an earlier call's write after
+    /// its synced commit (the sync marker) failed and left a change owed.
+    FailedMarkerGoesOn,
+    /// A cleaning's group of carries is limited by 4 MiB and half a region
+    /// only, not by the room beside the newest `Index`.
+    GroupIgnoresIndexRoom,
+    /// A group of carries that is refused ends its step, and its
+    /// operations are not tried one by one.
+    RefusedGroupSkipsRest,
+    /// A cleaning checks that a stream's or name's carry fits only as it
+    /// reaches it, after the rows of those before it are read.
+    FitCheckedWhileReading,
+    /// A victim whose cleaning was refused is chosen again once its live
+    /// count changes, under the same head region.
+    RefusedRetriedOnCount,
+    /// A step of a cleaning reads every operation of it before its first
+    /// commit.
+    GroupsBuiltFirst,
+    /// A pass that ends on a failed growth that is not `ENOSPC` does not
+    /// pause cleaning.
+    GrowthFailureNoPause,
+    /// After a pass that ended on a failure on a full volume, no pass runs
+    /// again, whatever the head region.
+    CleanPausedForGood,
+    /// A victim whose read failed is never chosen again.
+    UnreadForGood,
+    /// A change a cleaning's call could not start, with nothing written,
+    /// is left owed.
+    StopLeavesChangeOwed,
+    /// The frees at the end of a pass count their failures as the
+    /// caller's.
+    FinalFreesAreCallers,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -717,6 +749,17 @@ impl Mutation {
             Mutation::CleanWhileIndexTooLarge,
             Mutation::CarryOneCommitEach,
             Mutation::NoCarryLimit,
+            Mutation::FailedMarkerGoesOn,
+            Mutation::GroupIgnoresIndexRoom,
+            Mutation::RefusedGroupSkipsRest,
+            Mutation::FitCheckedWhileReading,
+            Mutation::RefusedRetriedOnCount,
+            Mutation::GroupsBuiltFirst,
+            Mutation::GrowthFailureNoPause,
+            Mutation::CleanPausedForGood,
+            Mutation::UnreadForGood,
+            Mutation::StopLeavesChangeOwed,
+            Mutation::FinalFreesAreCallers,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -967,6 +1010,17 @@ enum Mutation {
     CleanWhileIndexTooLarge,
     CarryOneCommitEach,
     NoCarryLimit,
+    FailedMarkerGoesOn,
+    GroupIgnoresIndexRoom,
+    RefusedGroupSkipsRest,
+    FitCheckedWhileReading,
+    RefusedRetriedOnCount,
+    GroupsBuiltFirst,
+    GrowthFailureNoPause,
+    CleanPausedForGood,
+    UnreadForGood,
+    StopLeavesChangeOwed,
+    FinalFreesAreCallers,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -2066,6 +2120,7 @@ impl LogWriter {
         if len < start + region_bytes {
             if let Err(e) = sys::grow_to(self.file(), &self.faults, start + region_bytes) {
                 undo(self, false);
+                self.rg_mut().clean.growth_failed = true;
                 if is_enospc(&e) {
                     self.rg_mut().enospc = true;
                 }
