@@ -5883,13 +5883,14 @@ says where the cut was (`cut_after_lost_marker`).
 **Where else a log is read to a bound.**
 
 - A base region whose `prev_end` follows a lost marker: the record that
-  ends at `prev_end` is a commit or an `Index` whose sync returned
-  (§R2.4, §R6.3), inside the bound. When it is a commit, the walk steps
-  over a lost marker before it. A marker just before an `Index` there
-  cannot be lost by a power loss: a marker is lost only when the sync of
-  the record after it has not returned (FORMAT-v6 §2.4, "A lost sync
-  marker"), and that `Index`'s sync returned and covers the marker
-  written before it. Not affected;
+  ends at `prev_end` is a commit, an `Index` or a `Closed` whose sync
+  returned (§R2.4, §R6.3), inside the bound. When it is a commit, the
+  walk steps over a lost marker before it. A `Closed` follows an
+  `Index`, not a marker, so no marker can be lost just before it. A
+  marker just before an `Index` there cannot be lost by a power loss: a
+  marker is lost only when the sync of the record after it has not
+  returned (FORMAT-v6 §2.4, "A lost sync marker"), and that `Index`'s
+  sync returned and covers the marker written before it. Not affected;
   `a_synced_read_to_a_prev_end_after_a_lost_marker`.
 - `region_held_back` in a refresh pops the last commit from what the
   refresh found and never cuts a log. A refresh that opens again goes
@@ -5957,15 +5958,15 @@ Each guard was seen red under a mutation, one at a time:
 `PrevEnd` read as `Cut` gives the same outcome as `PrevEnd` on every
 file a writer makes, apart from the message: the allowance needs a
 record that frames at the bound, 64 bytes after the log's end, and
-`prev_end` is the end of a commit or an `Index`, never past a marker
-(§R2.4), so a log that ends 64 bytes before it stops before a record of
-64 bytes ending there. The only record of 64 bytes a writer writes is a
-marker (a commit with no operations); a commit with operations and an
-`Index`, whose `Archive` section alone holds the 16-byte `file_uuid`,
-are longer. The record at the cut in the last
-guard is an `Index` the writer wrote in the same region after the
-marker: it frames and is numbered two more, but it names itself, not
-the `Index` of the commit before the marker.
+`prev_end` is the end of a commit, an `Index` or, when the change is
+the first work after a clean close, a `Closed`, never past a marker. A
+commit with operations and an `Index` are longer than 64 bytes. A
+`Closed` is 64 bytes, but follows only an `Index` (FORMAT-v6 §2.4), and
+the allowance needs a commit with operations as the log's last record.
+The record at the cut in the last guard is an `Index` the writer wrote
+in the same region after the marker: it frames and is numbered two
+more, but it names itself, not the `Index` of the commit before the
+marker.
 
 **The random test.** `random_clean.rs` no longer has the allowance; it
 counts the synced reads whose cut log ended at a lost marker. Without
