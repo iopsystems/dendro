@@ -5715,8 +5715,8 @@ on a failed marker, and the cap paragraph's figure; §R7.7's
 `regions_uncleanable`.
 
 **Fixtures that cleaning changed.** With the merge of the copies, one
-copy test failed: `copy_sources_into_that_meets_evicted_after_staging_
-drops_what_it_staged` saw no restart. Its setup's region change ran a
+copy test failed:
+`copy_sources_into_that_meets_evicted_after_staging_drops_what_it_staged` saw no restart. Its setup's region change ran a
 pass (`space_stats` showed one cleaning before the test's reader
 opened) that moved the segment the test frees out of region 0, so the
 free evicted nothing. Its writer now runs with cleaning off, and the
@@ -5724,8 +5724,8 @@ test asserts no cleaning before the reader opens; it restarts once
 again. To find other tests that pass without reaching their case, a run
 of every test with each cleaning logged by test name found cleaning
 under the cleaner's own tests and these: in `copy_size_tests`, the two
-random copy tests and `a_copy_sizes_commits_beside_an_index_grown_by_
-clock_offsets`, where cleaning in the source does not change the
+random copy tests and
+`a_copy_sizes_commits_beside_an_index_grown_by_clock_offsets`, where cleaning in the source does not change the
 copy's `Index`, which is what that test sizes against; in `copy_tests`,
 `copies_of_a_cleaned_file_hold_the_contents_of_the_uncleaned_one`,
 which cleans on purpose; three tests of `tests/publish_synced.rs`,
@@ -5735,8 +5735,8 @@ carry is not shipped again; and the writer threads of
 `tests/replicate_resume.rs` and `tests/resume_kill.rs`, which compare
 whole contents. No conversion test and no other copy or replication
 test cleaned. The copy tests built on `old_regions` already ran with
-cleaning off. A new test, `copies_while_the_sources_writer_cleans_hold_
-its_contents`, has the source's writer clean while `snapshot_into` and
+cleaning off. A new test,
+`copies_while_the_sources_writer_cleans_hold_its_contents`, has the source's writer clean while `snapshot_into` and
 `copy_sources_into` read: six cleanings, a freed position reused, one
 restart, and the writer's contents copied (red under
 `HeadsWaitForOpen`).
