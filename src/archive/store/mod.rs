@@ -3172,6 +3172,8 @@ mod region_parts_tests;
 mod region_tests;
 #[cfg(test)]
 mod region_writer_tests;
+#[cfg(all(test, feature = "write"))]
+mod synced_lost_marker_tests;
 #[cfg(test)]
 mod transaction_tests;
 
