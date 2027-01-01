@@ -1615,7 +1615,12 @@ To clean a victim:
    commits, since a second one would supersede the first's rows: a
    name's live rows at or below `through_ts` must fit one commit, up to
    an empty region's room (§R6.2). If they do not, the call is refused
-   with nothing changed, and the victim is not cleaned.
+   with nothing changed, and the victim is not cleaned. The operations
+   are grouped into commits of at most 4 MiB or half a region, as in
+   step 2, the caller rows' first and the documents' after them; one
+   larger is a commit of its own. A name or document whose operation is
+   refused, or whose read fails, is left out of its group and the others
+   are still restated; the victim is then left uncleaned after them.
 5. Write each part it holds that the newest `Index` names again, as a
    new part of its live entries (§R3.1's rewrite), into the open cold
    region, and sync. The next `Index` (§R4 says when one is written)
@@ -1677,7 +1682,8 @@ live-byte count changes (retention, say, removes the rows that did not
 fit): its cleaning would be refused again, and the pass would repeat
 the same reads for ever. Such a region is outside the bound of §R7.5.
 A carry whose rows alone do not fit is refused before any of them is
-read.
+read, so a stream or name with many regions of live rows costs no reads
+at each pass that meets it.
 
 A read of a cleaning that fails leaves the victim uncleaned in the same
 way, and the pass goes on. Later passes do not choose that victim again
