@@ -27,15 +27,20 @@ fn create(path: &std::path::Path) -> (ArchiveMut, i64) {
     (db, id)
 }
 
-/// Commit segment `q` of stream "s"; returns the file offset where the log
-/// ends after it, its marker included.
-fn seg(db: &mut ArchiveMut, id: i64, q: u64) -> u64 {
+/// Commit segment `q` of stream "s".
+fn insert(db: &mut ArchiveMut, id: i64, q: u64) {
     let m = crate::archive::SegmentMeta {
         rows: 1,
         first_ts: q as i64 * 10,
         last_ts: q as i64 * 10 + 5,
     };
     db.insert_segment(id, "s", q, &m, b"data").unwrap();
+}
+
+/// [`insert`] in a region file; returns the file offset where the log
+/// ends after it, its marker included.
+fn seg(db: &mut ArchiveMut, id: i64, q: u64) -> u64 {
+    insert(db, id, q);
     db.with_log_writer(|w| w.end_file_for_test())
 }
 
@@ -176,4 +181,77 @@ fn a_synced_read_to_a_prev_end_after_a_lost_marker() {
     assert!(r.read_segment_bytes(id, "s", 3).unwrap().is_none());
     let r = Archive::open(&copy).unwrap();
     assert!(synced_has(&r, id, 2), "its prev_end shows it synced");
+}
+
+/// The linear layout's counterpart: its cut open reads the file cut at the
+/// last commit's start and takes the log wherever it ends.
+#[test]
+fn a_synced_read_of_a_linear_file_with_an_unmarked_commit_after_a_lost_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let mut db =
+        ArchiveMut::create_with_layout_faults(&path, Layout::Linear, Faults::none()).unwrap();
+    let meta = SourceMeta {
+        labels: Default::default(),
+        metadata: Default::default(),
+        clock_anchor_wall_ns: 0,
+    };
+    let id = db.insert_source(&meta).unwrap();
+    let linear_seg = |db: &mut ArchiveMut, q: u64| {
+        insert(db, id, q);
+        db.with_log_writer(|w| w.end())
+    };
+    linear_seg(&mut db, 0);
+    let first = linear_seg(&mut db, 1);
+    let last = linear_seg(&mut db, 2);
+    let mut bytes = std::fs::read(&path).unwrap();
+    lose_markers(&mut bytes, &[first, last]);
+    let copy = dir.path().join("b.dendro");
+    std::fs::write(&copy, &bytes).unwrap();
+    let r = Archive::open(&copy).unwrap();
+    assert!(r.read_segment_bytes(id, "s", 2).unwrap().is_some());
+    only_lost_markers(&r);
+    let r = Archive::open(&copy).unwrap();
+    assert!(!synced_has(&r, id, 2), "the last commit has no marker");
+    assert!(synced_has(&r, id, 1), "a record after it shows it synced");
+}
+
+/// A cut log that ends one marker before the cut is damage when the record
+/// at the cut does not show a lost marker there: here it does not check.
+#[test]
+fn a_cut_log_short_of_the_cut_without_a_lost_marker_is_corrupt() {
+    use crate::archive::v6::log::{self, Counts};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.dendro");
+    let (mut db, id) = create(&path);
+    seg(&mut db, id, 0);
+    let first = seg(&mut db, id, 1);
+    let last = seg(&mut db, id, 2);
+    let mut bytes = std::fs::read(&path).unwrap();
+    lose_markers(&mut bytes, &[first, last]);
+    let opened = log::open(&bytes[..], "t").unwrap();
+    let record_len = u64::from_le_bytes(opened.last_tail[..8].try_into().unwrap());
+    let cap = region::open::Cap {
+        at: opened.end - record_len,
+        region: opened.regions.as_ref().unwrap().base,
+    };
+    let header = log::read_header(&bytes[..], "t").unwrap().1;
+    let capped = |bytes: &[u8]| {
+        region::open::open_capped(
+            bytes,
+            "t",
+            &header,
+            &mut Counts::default(),
+            Some(&cap),
+            &Default::default(),
+        )
+    };
+    assert_eq!(capped(&bytes).unwrap().end, cap.at - log::MARKER_LEN);
+    // The left-out commit's meta, just after its head, no longer checks.
+    bytes[first as usize + 40] ^= 1;
+    let got = capped(&bytes);
+    assert!(
+        matches!(&got, Err(Error::Corrupt { detail, .. }) if detail.contains("cut at")),
+        "{got:?}"
+    );
 }

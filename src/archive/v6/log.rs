@@ -2025,7 +2025,26 @@ fn cut_after_lost_marker<R: ReadAt + ?Sized>(
     let Some(prev) = record_ending_at(r, opened.end).map_err(|e| read_err(what, e))? else {
         return Ok(false);
     };
-    Ok(is_lost_marker(&prev, &next))
+    let lost = is_lost_marker(&prev, &next);
+    #[cfg(test)]
+    if lost {
+        CUT_AT_LOST_MARKER.with(|n| n.set(n.get() + 1));
+    }
+    Ok(lost)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many cut logs, on this thread, ended at a lost marker before
+    /// the cut ([`cut_after_lost_marker`]).
+    static CUT_AT_LOST_MARKER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Take the count of cut logs that ended at a lost marker before the cut,
+/// on this thread, since the last call.
+#[cfg(all(test, feature = "write"))]
+pub(crate) fn take_cut_at_lost_marker() -> u64 {
+    CUT_AT_LOST_MARKER.with(|n| n.replace(0))
 }
 
 /// A segment blob of `catalog` that lies in a region `space` does not
