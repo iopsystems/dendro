@@ -129,7 +129,7 @@ pub(crate) struct Live {
 
 impl Live {
     /// The live bytes of region `seq`, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "write"))]
     pub(crate) fn of_seq(&self, seq: u64) -> u64 {
         self.by_seq.get(&seq).copied().unwrap_or(0)
     }
