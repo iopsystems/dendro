@@ -5805,3 +5805,45 @@ seeds committed a `MoveBlobs`, 82 a `CarryCallerRows`, 54 a
 244 held views read as evicted; 3 synced reads met the lost-marker
 defect of Step 5a). `scripts/fuzz.sh 60 open_bytes open_path verify
 writer_open` (nightly, as the script defaults) found nothing.
+
+### Fifth round: sentences that overstated the code
+
+A review of the fourth round found no data loss, wrong contents or
+crash-safety hole, and no code changed in this round. It found these
+sentences false or incomplete, now corrected:
+
+- The CHANGELOG said a copy writes fewer rows in an operation "when the
+  head region has less room". `push_region` halves an operation only
+  when it fits neither the head region nor an empty region beside the
+  planned `Index`; when only the head region is short, the writer
+  changes region and the operation stays whole. It now says so.
+- The CHANGELOG and §R9 counted each row of an operation of at most
+  256 KiB with 36 bytes of meta, and left out the name a caller-row
+  operation holds. Both now say the name is not counted.
+- The rustdoc of `copy_sources_into` and `copy_sources_into_as_copies`,
+  and the fourth round above, said the filters run twice in each run on
+  a region source. The counts for one source with one stream were 1 and
+  2 calls (source filter, stream filter) on a linear file, 2 and 3 on a
+  reader of a region file, and 1 and 2 on a writing handle of a region
+  file. They now say that a reader of a region file calls the filters
+  once more in each run, to choose the blobs it reads ahead.
+- §R9, the rustdoc of `snapshot_into` and the CHANGELOG gave one cause
+  for a copy refused where its source was not. Each caller-row
+  operation of the copy adds an entry to the `Index`, so many small
+  caller rows can also be refused when the `Index` leaves a few KiB of
+  a region: the review's case, 1,200 caller rows of 500 bytes written
+  in one operation and the `Index` then grown, copies with 16 KiB of
+  room left and is refused with 8 KiB.
+- The doc of `region_batch_room` said the plan runs at most once per
+  region change. It runs once for each commit whose first operation
+  does not fit the head region, and once more for each time that
+  operation is halved.
+
+Two tests passed under a mutation and are tightened:
+
+| test | red under | message |
+|---|---|---|
+| `small_caller_rows_beside_a_large_index_are_copied`, its rows now sharing a `ts` | `push_region` pushing the second half before the first | "the copy's contents differ" |
+| `a_copy_reads_every_blob_ahead_oldest_region_first`, source a's segment now with a caller index, 6 reads | `copy_refs` not adding a segment's caller index | "every blob read ahead: [1, 2, 3, 3, 3]", left 5, right 6 |
+
+Main had not moved since the fourth round's merge.
