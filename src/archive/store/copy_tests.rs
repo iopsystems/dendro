@@ -867,7 +867,8 @@ fn a_copy_releases_its_read_ahead_when_it_returns() {
 /// §R9: a copy reads ahead every blob it needs, documents among them,
 /// oldest region `seq` first whatever the catalog's order: the document is
 /// in the oldest region, the second source's segment in the next, and the
-/// first source's segment, live row and caller row in the newest.
+/// first source's segment with its caller index, live row and caller row
+/// in the newest.
 #[test]
 fn a_copy_reads_every_blob_ahead_oldest_region_first() {
     let (d, path) = tmp();
@@ -885,7 +886,7 @@ fn a_copy_reads_every_blob_ahead_oldest_region_first() {
     db.insert_segment(b, "cpu", 0, &seg, b"segment of b")
         .unwrap();
     with_writer(&db, |w| w.force_region_change());
-    db.insert_segment(a, "cpu", 0, &seg, b"segment of a")
+    db.insert_segment_with_index(a, "cpu", 0, &seg, b"segment of a", Some(b"index of a"))
         .unwrap();
     db.insert_wal_rows(a, &[wal("cpu", 100)]).unwrap();
     let row = CallerRow {
@@ -900,7 +901,7 @@ fn a_copy_reads_every_blob_ahead_oldest_region_first() {
     let _h = hook(move |_, _, seq| seen.borrow_mut().push(seq));
     src.snapshot_into(&d.path().join("a.dendro")).unwrap();
     let reads = reads.borrow().clone();
-    assert_eq!(reads.len(), 5, "every blob read ahead: {reads:?}");
+    assert_eq!(reads.len(), 6, "every blob read ahead: {reads:?}");
     assert!(reads.windows(2).all(|w| w[0] <= w[1]), "{reads:?}");
     assert!(reads[0] < reads[1] && reads[1] < reads[2], "{reads:?}");
 }
