@@ -76,12 +76,14 @@ fn a_writer_open_issues_no_seq_at_or_below_the_newest_index_high_seq() {
 }
 
 /// A file closed cleanly with a left head region that nothing names, which
-/// only a writer open frees (the writer frees only cold regions and the
-/// positions a change held): every segment is dropped, and two region
-/// changes follow, so that no `Index` in the base's log names the first
-/// head region.
+/// only a writer open frees (this writer keeps left head regions for the
+/// open, `set_free_heads_for_test(false)`, as writers before §R7.2's frees
+/// while running did): every segment is dropped, and two region changes
+/// follow, so that no `Index` in the base's log names the first head
+/// region.
 fn with_a_dead_head_region() -> (Sim, (u32, u64)) {
     let mut s = Sim::new();
+    s.lw(|w| w.set_free_heads_for_test(false));
     let first = s.lw(|w| w.head_region());
     let all: Vec<u64> = (0..200).collect();
     s.drop_segments(&all);
@@ -159,10 +161,12 @@ fn a_writer_opens_deferred_frees_are_made_at_the_next_change() {
     s.lw(|w| w.force_region_change());
     s.segment(2000).unwrap();
     assert_eq!(s.lw(|w| w.pending_for_test()), "none");
+    // By position and `seq`: a cleaning after the change may reuse the
+    // freed position.
     assert!(!s
         .lw(|w| w.regions_in_use_for_test())
         .iter()
-        .any(|u| u.0 == dead.0));
+        .any(|u| (u.0, u.1) == dead));
     assert!(!in_use_on_disk(&s).contains(&dead), "a tombstone");
     s.live_checks();
     let want = s.catalog();

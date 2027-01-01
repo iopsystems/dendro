@@ -1,6 +1,6 @@
 //! Random runs of the cleaning operations, harsher than
-//! `random_work_with_verify_after_every_end`: every blob, caller row and
-//! document is read and compared, through readers that refresh across the
+//! `random_work_with_verify_after_every_end`: every blob, caller row,
+//! live WAL row of two streams and document is read and compared, through readers that refresh across the
 //! work and views held during it, and the live counters are compared with
 //! a rebuild after every step.
 
@@ -13,12 +13,26 @@ use std::collections::BTreeMap;
 mod clean_rules;
 
 /// Everything a reader returns: segments (data, caller index), the caller
-/// rows of `c` in read order, and each document name's revisions.
+/// rows of `c` in read order, the live WAL rows of `w` and `x`, and each
+/// document name's revisions.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Model {
     segs: BTreeMap<u64, (u32, usize, Option<Vec<u8>>)>,
     caller: Vec<(i64, Vec<u8>)>,
     docs: Vec<(String, String, Option<String>)>,
+    /// Live WAL rows of the streams `w` (0) and `x` (1).
+    rows: BTreeMap<(u8, i64), Vec<u8>>,
+}
+
+thread_local! {
+    /// The stream ids of `w` and `x` in this thread's run.
+    static WX: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The index in [`Model::rows`] of the stream with id `id`: 0 for `w`, 1
+/// for `x`.
+fn stream_ix(id: u32) -> u8 {
+    u8::from(WX.with(std::cell::Cell::get).1 == id)
 }
 
 fn payload(seq: u64, len: usize) -> Vec<u8> {
@@ -50,6 +64,19 @@ fn apply_model(m: &Model, ops: &[Op<Vec<u8>>]) -> Model {
                 m.caller.extend(rows.iter().cloned());
                 m.caller.sort_by_key(|r| r.0);
             }
+            Op::WalRows { rows, .. } => {
+                for x in rows {
+                    m.rows.insert((stream_ix(x.stream_id), x.ts), x.row.clone());
+                }
+            }
+            Op::RetireRows { stream_id, through_ts, .. } => {
+                let i = stream_ix(*stream_id);
+                m.rows.retain(|k, _| k.0 != i || k.1 > *through_ts);
+            }
+            Op::ResetStream { stream_id, .. } => {
+                let i = stream_ix(*stream_id);
+                m.rows.retain(|k, _| k.0 != i);
+            }
             Op::DropCallerRows { below_ts, .. } => m.caller.retain(|r| r.0 >= *below_ts),
             Op::PutDocument(d) => m.docs.push((
                 d.name.clone(),
@@ -79,6 +106,11 @@ fn read_all(db: &Archive, src: u32) -> crate::error::Result<Model> {
             .into_iter()
             .map(|r| (r.ts, r.blob))
             .collect();
+        for (i, s) in ["w", "x"].into_iter().enumerate() {
+            for r in db.live_wal(i64::from(src), s)? {
+                m.rows.insert((i as u8, r.ts), r.row);
+            }
+        }
         for n in 0..3 {
             for r in db.document_history("k", &format!("d{n}"))? {
                 m.docs.push(match r {
@@ -130,6 +162,7 @@ struct Run {
     alts: Vec<Model>,
     q: u64,
     caller_ts: i64,
+    row_ts: i64,
     doc: u64,
     log: Vec<String>,
     n: Counts,
@@ -156,6 +189,12 @@ fn sim(mode: CrashMode) -> Sim {
         last_ts: 5,
     };
     w.insert_segment(id, "s", 0, &m, &payload(0, 30)).unwrap();
+    let row = |s: &str| crate::archive::WalRow { stream: s.into(), ts: 1, wall_offset: 0, row: vec![9; 5] };
+    w.insert_wal_rows(id, &[row("w"), row("x")]).unwrap();
+    w.with_log_writer(|lw| {
+        let s = lw.catalog().sources.values().next().unwrap();
+        WX.with(|c| c.set((s.stream_id("w").unwrap(), s.stream_id("x").unwrap())));
+    });
     let (src, stream) = w.with_log_writer(|lw| {
         let (&src, s) = lw.catalog().sources.iter().next().unwrap();
         (src, s.stream_id("s").unwrap())
@@ -210,7 +249,41 @@ impl Run {
     fn op(&mut self) {
         let src = self.s.src;
         let mut ops: Vec<Op<Vec<u8>>> = vec![];
-        match self.rng.n(100) {
+        let (wid, xid) = WX.with(std::cell::Cell::get);
+        let pick = if self.rng.n(100) < 45 { 1000 + self.rng.n(20) } else { self.rng.n(100) };
+        match pick {
+            1000..=1012 => {
+                let mut rows = vec![];
+                for _ in 0..1 + self.rng.n(4) {
+                    self.row_ts += 1;
+                    let big = self.rng.n(12) == 0;
+                    let len = self.rng.n(if big { 900 << 10 } else { 90 << 10 }) as usize;
+                    let len = if self.rng.n(5) == 0 { 0 } else { len };
+                    rows.push(crate::archive::v6::ops::WalRowOp {
+                        stream_id: if self.rng.n(4) == 0 { wid } else { xid },
+                        ts: self.row_ts,
+                        wall_offset: 0,
+                        row: payload(self.row_ts as u64, len),
+                    });
+                }
+                ops = vec![Op::WalRows { source_id: src, rows }];
+            }
+            1013..=1018 => {
+                let w = self.rng.n(4) == 0;
+                let back = self.rng.n(if w { 40 } else { 6 }) as i64;
+                ops = vec![Op::RetireRows {
+                    source_id: src,
+                    stream_id: if w { wid } else { xid },
+                    through_ts: self.row_ts - back,
+                }];
+            }
+            1019 => {
+                ops = vec![Op::ResetStream {
+                    source_id: src,
+                    stream_id: if self.rng.n(3) == 0 { wid } else { xid },
+                    floor: None,
+                }];
+            }
             0..=14 => {
                 let k = 1 + self.rng.n(20);
                 let index = self.rng.n(2) == 0;
@@ -453,12 +526,15 @@ fn random_clean(seed: u64, steps: u64, mode: CrashMode) -> Result<Counts, String
     first
         .segs
         .insert(0, (crc32c::crc32c(&payload(0, 30)), 30, None));
+    first.rows.insert((0, 1), vec![9; 5]);
+    first.rows.insert((1, 1), vec![9; 5]);
     let mut r = Run {
         s,
         rng,
         alts: vec![first],
         q: 1,
         caller_ts: 0,
+        row_ts: 1,
         doc: 0,
         log: vec![],
         n: Counts::default(),
