@@ -5714,6 +5714,49 @@ which for a name read the framing and meta of its runs), steps 2 to 4
 on a failed marker, and the cap paragraph's figure; §R7.7's
 `regions_uncleanable`.
 
+**Fixtures that cleaning changed.** With the merge of the copies, one
+copy test failed: `copy_sources_into_that_meets_evicted_after_staging_
+drops_what_it_staged` saw no restart. Its setup's region change ran a
+pass (`space_stats` showed one cleaning before the test's reader
+opened) that moved the segment the test frees out of region 0, so the
+free evicted nothing. Its writer now runs with cleaning off, and the
+test asserts no cleaning before the reader opens; it restarts once
+again. To find other tests that pass without reaching their case, a run
+of every test with each cleaning logged by test name found cleaning
+under the cleaner's own tests and these: in `copy_size_tests`, the two
+random copy tests and `a_copy_sizes_commits_beside_an_index_grown_by_
+clock_offsets`, where cleaning in the source does not change the
+copy's `Index`, which is what that test sizes against; in `copy_tests`,
+`copies_of_a_cleaned_file_hold_the_contents_of_the_uncleaned_one`,
+which cleans on purpose; three tests of `tests/publish_synced.rs`,
+whose case (a commit whose sync failed is never shipped) is checked
+before the region change that cleans, and whose later check shows a
+carry is not shipped again; and the writer threads of
+`tests/replicate_resume.rs` and `tests/resume_kill.rs`, which compare
+whole contents. No conversion test and no other copy or replication
+test cleaned. The copy tests built on `old_regions` already ran with
+cleaning off. A new test, `copies_while_the_sources_writer_cleans_hold_
+its_contents`, has the source's writer clean while `snapshot_into` and
+`copy_sources_into` read: six cleanings, a freed position reused, one
+restart, and the writer's contents copied (red under
+`HeadsWaitForOpen`).
+
+**Counts at this round's code** (rustc 1.101.0). `cargo test
+--all-features --no-fail-fast` passes 1214 tests (17 ignored); `cargo
+test --no-default-features --features archive` passes 569 (2 ignored);
+fmt, the four clippy runs, the docs and `check-wasm.sh` pass.
+`SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
+exits 0: of the 1000 seeds, 841 cleaned a region, 893 freed a head
+region while the writer ran, 168 ended a pass on a failure and 429
+refused a cleaning. The linear sweep over the same range fails only on
+seeds 180 and 697. `random_cleaning_with_readers` passes seeds 1..301
+in each crash mode (release build): 21673 cleanings, at most 15 victims
+in one pass, no pass at its cap and no failed bound; 2376 held views
+read as evicted. `random_work_with_verify_after_every_end` passes seeds
+1..301. `scripts/fuzz.sh 60 open_bytes open_path verify writer_open`
+found nothing (39279, 27170, 28230 and 6198 runs). Each test this round
+added was seen red under its mutation on this code.
+
 ## Step 6: copies, conversion and the publisher
 
 **What was built.** Plan step 6, from main with the writer's parts
