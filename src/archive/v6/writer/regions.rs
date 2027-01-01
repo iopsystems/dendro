@@ -315,8 +315,12 @@ pub(crate) struct Regions {
     space: Arc<Space>,
     live: Live,
     /// When each region left after a failure and each position held was
-    /// counted, for the cap (§R6.3).
+    /// counted, for the cap (§R6.3): those of the caller's commits and of
+    /// everything else but a cleaning.
     counted: VecDeque<Option<Instant>>,
+    /// The same for the failures met while a cleaning pass runs (§R7.4):
+    /// counted apart, and never what stops the writer.
+    clean_counted: VecDeque<Option<Instant>>,
     /// The writer stopped at the cap, with the last error (§R6.3).
     stopped: Option<String>,
     /// A write failed with `ENOSPC`: punch nothing more, and prefer
@@ -624,6 +628,28 @@ pub(crate) enum Mutation {
     PassGoesOnAfterFailure,
     /// A region closed during a pass may be a candidate in it.
     CandidateClosedInPass,
+    /// A cleaning's failures count toward the cap with the caller's, and
+    /// can stop the writer.
+    CleanFailuresShareCap,
+    /// A pass starts whatever cleaning's failures in the last hour.
+    CleanPastCapRuns,
+    /// After a pass that ended on a failure on a full volume, the next
+    /// commit starts a pass again.
+    CleanOnFullVolume,
+    /// A candidate's live bytes are compared with what is written in it
+    /// only, not with its room (§R7.4).
+    CandidateIgnoresRoom,
+    /// A read of a cleaning that fails ends the pass, as a failed write
+    /// does.
+    UnreadEndsPass,
+    /// A carry reads its rows before it checks that they fit a commit.
+    CarryReadsBeforeFitCheck,
+    /// A pass cleans while the next `Index` does not fit an empty region.
+    CleanWhileIndexTooLarge,
+    /// Step 4 makes one commit for each caller name and document.
+    CarryOneCommitEach,
+    /// A cleaning's carries are grouped into commits of any size.
+    NoCarryLimit,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -682,6 +708,15 @@ impl Mutation {
             Mutation::CleanedDoesNotWait,
             Mutation::PassGoesOnAfterFailure,
             Mutation::CandidateClosedInPass,
+            Mutation::CleanFailuresShareCap,
+            Mutation::CleanPastCapRuns,
+            Mutation::CleanOnFullVolume,
+            Mutation::CandidateIgnoresRoom,
+            Mutation::UnreadEndsPass,
+            Mutation::CarryReadsBeforeFitCheck,
+            Mutation::CleanWhileIndexTooLarge,
+            Mutation::CarryOneCommitEach,
+            Mutation::NoCarryLimit,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -818,21 +853,44 @@ impl Regions {
     }
 
     /// Count a region left after a failure or a position held toward the
-    /// cap (§R6.3, "The cap"); whether the writer must stop.
+    /// cap (§R6.3, "The cap"); whether the writer must stop. A failure met
+    /// while a cleaning pass runs goes to a count of its own, which never
+    /// stops the writer (§R7.4): the caller's commits may all be
+    /// succeeding. It counts for whichever runs when it happens, so a
+    /// change that a cleaning's failure left owed and that the caller's
+    /// next commit attempts counts that commit's failures as the caller's.
     fn count_failure(&mut self) -> bool {
-        let now = monotonic_now();
-        self.counted.push_back(now);
-        if let Some(n) = now {
-            while self
-                .counted
-                .front()
-                .is_some_and(|t| t.is_some_and(|t| n.duration_since(t) > CAP_WINDOW))
-            {
-                self.counted.pop_front();
-            }
+        let cleaning = self.clean.running && !self.mutated(Mutation::CleanFailuresShareCap);
+        let q = if cleaning {
+            &mut self.clean_counted
+        } else {
+            &mut self.counted
+        };
+        window(q, monotonic_now());
+        if cleaning {
+            return false;
         }
-        let limit = (self.in_use.len() / 4).max(2);
-        self.counted.len() > limit && !self.mutated(Mutation::NoCap)
+        self.counted.len() > self.cap() && !self.mutated(Mutation::NoCap)
+    }
+
+    /// The cap's limit: max(2, a quarter of the regions in use).
+    fn cap(&self) -> usize {
+        (self.in_use.len() / 4).max(2)
+    }
+
+    /// Whether the failures cleaning passes met in the last hour are past
+    /// the cap's limit: no pass starts then (§R7.4).
+    pub(super) fn clean_failures_past_cap(&mut self) -> bool {
+        let now = monotonic_now();
+        if let Some(n) = now {
+            prune(&mut self.clean_counted, n);
+        }
+        let q = if self.mutated(Mutation::CleanFailuresShareCap) {
+            &self.counted
+        } else {
+            &self.clean_counted
+        };
+        q.len() > self.cap() && !self.mutated(Mutation::CleanPastCapRuns)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -900,6 +958,15 @@ enum Mutation {
     CleanedDoesNotWait,
     PassGoesOnAfterFailure,
     CandidateClosedInPass,
+    CleanFailuresShareCap,
+    CleanPastCapRuns,
+    CleanOnFullVolume,
+    CandidateIgnoresRoom,
+    UnreadEndsPass,
+    CarryReadsBeforeFitCheck,
+    CleanWhileIndexTooLarge,
+    CarryOneCommitEach,
+    NoCarryLimit,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -950,6 +1017,25 @@ fn note_part(n: PartNote) {
 /// A fresh nonce (§R2.2): random, chosen at every header write.
 fn nonce() -> Result<u64> {
     Ok(u64::from_le_bytes(random_bytes::<8>()?))
+}
+
+/// Add a failure at `now` to the cap's count `q`, and drop those older
+/// than the window.
+fn window(q: &mut VecDeque<Option<Instant>>, now: Option<Instant>) {
+    q.push_back(now);
+    if let Some(n) = now {
+        prune(q, n);
+    }
+}
+
+/// Drop from the cap's count `q` the failures older than the window.
+fn prune(q: &mut VecDeque<Option<Instant>>, now: Instant) {
+    while q
+        .front()
+        .is_some_and(|t| t.is_some_and(|t| now.duration_since(t) > CAP_WINDOW))
+    {
+        q.pop_front();
+    }
 }
 
 fn is_enospc(e: &std::io::Error) -> bool {
@@ -1368,6 +1454,7 @@ impl LogWriter {
             space: Arc::new(Space::from_regions(region_bytes, file_uuid, [])),
             live: Live::default(),
             counted: VecDeque::new(),
+            clean_counted: VecDeque::new(),
             stopped: None,
             enospc: false,
             punches: Vec::new(),
@@ -2580,6 +2667,7 @@ impl LogWriter {
             space: Arc::clone(&o_regions.space),
             live: Live::default(),
             counted: VecDeque::new(),
+            clean_counted: VecDeque::new(),
             stopped: None,
             enospc: false,
             punches: Vec::new(),

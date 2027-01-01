@@ -213,6 +213,8 @@ pub(crate) enum Durability {
 
 /// Write all of `buf` at `offset`.
 pub(crate) fn write_at(file: &Handle, faults: &Faults, buf: &[u8], offset: u64) -> io::Result<()> {
+    #[cfg(test)]
+    super::io::test_io::on_write(offset, buf.len() as u64)?;
     let allow = faults.check(FaultPoint::Write)?;
     // The fault model of a full volume: a write that needs a new block (one
     // over a hole, or at or past the end of file) fails as on APFS.

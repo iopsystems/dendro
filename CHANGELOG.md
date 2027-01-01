@@ -149,16 +149,20 @@ prerelease, but does not publish to crates.io.
   file whose `Index` names parts. After each commit's sync the writer
   runs a cleaning pass (FORMAT-v6-regions §R7.4): while the bytes of the
   regions in use exceed 1.2 times the live bytes, it cleans, of the closed
-  regions in use when the pass began, the one at most half live with the
-  fewest live bytes, restating its rows,
+  regions in use when the pass began, the one with the fewest live bytes,
+  if they are at most half of what it holds and of what an empty region
+  can hold beside its `Index`, restating its rows,
   segment blobs, caller rows, document bodies and `Index` parts in the
   head and a cold region. A cleaned region is freed once no `Index` in the
   head region's log names it, usually at the next region change. A
   failed write or sync ends the pass; a cleaning that is refused (rows of
   one name that do not fit one commit, a document revision that cannot be
-  restated, a row or body that does not match its CRC) leaves the region
-  as it was, and later passes do not choose it again until its live bytes
-  change. The writer frees a left head region or cold region that nothing
+  restated, a row or body that does not match its CRC) leaves in the
+  region the items that no earlier step of that cleaning moved, and later
+  passes do not choose it again until its live bytes change; after a read
+  that fails, until the next region change. A cleaning's failures do not
+  stop the writer, and no pass runs while the next `Index` does not fit
+  an empty region. The writer frees a left head region or cold region that nothing
   keeps while it runs, as well as at a writer open and after a failed
   header; a punch queued for a region is dropped when its position is
   freed or reused. A `MoveBlobs` whose commit would not fit is refused

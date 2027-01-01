@@ -253,6 +253,18 @@ impl Regions {
         }
     }
 
+    /// Whether an `Index` planned at `len` bytes fits an empty region beside
+    /// a marker.
+    fn planned_fits(&self, len: u64) -> bool {
+        len.saturating_add(INDEX_SLACK + MARKER_LEN) <= self.region_bytes - HEADER_BLOCK
+    }
+
+    /// Whether the next `Index` of `catalog`, as planned, fits an empty
+    /// region: when it does not, no region change can complete.
+    pub(super) fn next_index_fits(&self, catalog: &Catalog) -> bool {
+        self.planned_fits(self.plan(catalog).len)
+    }
+
     /// The writer's parts `keep`, then the new parts `new` at `refs`.
     fn named_with<'a>(
         &'a self,
@@ -492,8 +504,7 @@ impl LogWriter {
     /// not move (§R3.1) is too large. The change it is for stays owed.
     pub(super) fn prepare_parts(&mut self) -> Result<()> {
         let plan = self.rg().plan(&self.catalog);
-        let room = self.rg().region_bytes - HEADER_BLOCK;
-        if plan.len.saturating_add(INDEX_SLACK + MARKER_LEN) > room {
+        if !self.rg().planned_fits(plan.len) {
             let r = self.rg_mut();
             if r.pending.is_none() {
                 r.pending = Some(super::Pending::Leave { abandoned: false });
@@ -1123,5 +1134,13 @@ impl LogWriter {
     #[cfg(test)]
     pub(crate) fn set_region_end_for_test(&mut self, seq: u64, end: u64) {
         self.rg_mut().ends.insert(seq, end);
+    }
+}
+
+#[cfg(test)]
+impl LogWriter {
+    /// The planned length of the next `Index`.
+    pub(crate) fn plan_len_for_test(&self) -> u64 {
+        self.rg().plan(&self.catalog).len
     }
 }

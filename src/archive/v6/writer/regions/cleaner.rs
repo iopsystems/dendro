@@ -10,14 +10,15 @@
 //! writes or syncs fails, and the pass ends with it. A call that is
 //! refused (what it would write does not fit, or what it reads does not
 //! match its CRC) leaves the victim uncleaned for the rest of the pass,
-//! and for later passes until its live-byte count changes; the pass goes
-//! on with the next candidate.
+//! and for later passes until its live-byte count changes; a read that
+//! fails leaves it until the next region change. The pass goes on with the
+//! next candidate.
 
 #![cfg_attr(not(all(test, feature = "write")), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{trace, LogWriter, Mutation, Regions, HEADER_BLOCK};
+use super::{trace, LogWriter, Mutation, Pending, Regions, Role, HEADER_BLOCK};
 use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::ops::{CarryRowOp, Op, MOVE_DATA, MOVE_INDEX};
 use crate::archive::v6::region::{seq_of, Mapped};
@@ -88,6 +89,8 @@ pub(crate) enum PassEnd {
     NoCandidate,
     /// A cleaning stopped on a failed write or sync.
     Failed,
+    /// The next `Index`, as planned, does not fit an empty region.
+    IndexTooLarge,
     /// The pass cleaned as many victims as regions were in use at its
     /// start ([`CleanState::victims_max`]).
     VictimCap,
@@ -122,7 +125,8 @@ pub(crate) fn note(n: CleanNote) {
 }
 
 /// How the last pass ended, how many victims it cleaned, and §R7.5's bound
-/// at its end (`None` after a pass that stopped on a failure).
+/// at its end (`None` after a pass that stopped on a failure, or because the
+/// next `Index` does not fit).
 pub(crate) type LastPass = (PassEnd, u64, Option<std::result::Result<(), String>>);
 
 /// The cleaner's state in a region writer.
@@ -133,13 +137,20 @@ pub(crate) struct CleanState {
     /// the position rules turns it off to keep them for a writer open.
     pub(super) free_heads: bool,
     /// A pass is running: its own commits start none.
-    running: bool,
+    pub(super) running: bool,
     /// The regions this handle has cleaned in their current use, by `seq`
     /// (§R7.4, *waits*). A region freed and used again has a new `seq`.
     cleaned: BTreeSet<u64>,
     /// The regions whose cleaning a call refused, by `seq`, with their
     /// live-byte count then: not chosen again until it changes.
     refused: BTreeMap<u64, u64>,
+    /// The regions whose cleaning met a read that failed, by `seq`, with
+    /// the head region's `seq` then: not chosen again until the head region
+    /// changes.
+    unread: BTreeMap<u64, u64>,
+    /// The head region's `seq` when a pass last ended on a failure with the
+    /// volume full: no pass runs until the head region changes.
+    full_at: Option<u64>,
     /// §R7.7: victims cleaned, and the live bytes they held when chosen
     /// less what they held after.
     pub(super) cleanings: u64,
@@ -169,6 +180,8 @@ impl CleanState {
             running: false,
             cleaned: BTreeSet::new(),
             refused: BTreeMap::new(),
+            unread: BTreeMap::new(),
+            full_at: None,
             cleanings: 0,
             bytes_cleaned: 0,
             passes: 0,
@@ -189,6 +202,21 @@ enum Stop {
     /// A call was refused with nothing of it written: the victim is left
     /// uncleaned, and the pass goes on.
     Refused(Error),
+    /// A read failed with nothing of the call written: the victim is left
+    /// uncleaned until the next region change, and the pass goes on.
+    Unread(Error),
+}
+
+/// The bytes a carry of step 4 adds to its commit, about: its rows or body,
+/// and their meta.
+fn carry_len(op: &Op<Vec<u8>>) -> u64 {
+    match op {
+        Op::CarryCallerRows { name, rows, .. } => {
+            64 + name.len() as u64 + rows.iter().map(|(_, b)| b.len() as u64 + 24).sum::<u64>()
+        }
+        Op::CarryDocument { uuid, body } => 64 + uuid.len() as u64 + body.len() as u64,
+        _ => 64,
+    }
 }
 
 impl Regions {
@@ -212,6 +240,29 @@ impl Regions {
         } else {
             self.ends.get(&seq).map_or(HEADER_BLOCK, |e| e - start)
         }
+    }
+
+    /// The bytes a candidate's live bytes are compared with (§R7.4): what is
+    /// written in the region, or what an empty region of its role can hold
+    /// if that is less. A head region opens with an `Index`, so its live
+    /// items fill a new one in the room that `Index` leaves, and moving more
+    /// than half of that room frees less than it writes.
+    fn cleanable(&self, p: u32, seq: u64, head_end: u64) -> u64 {
+        let room = if self.in_use[&p].role == Role::Head {
+            (self.region_bytes - HEADER_BLOCK).saturating_sub(self.last_index_len)
+        } else {
+            self.cold_cap
+        };
+        if self.mutated(Mutation::CandidateIgnoresRoom) {
+            return self.written(p, seq, head_end);
+        }
+        self.written(p, seq, head_end).min(room)
+    }
+
+    /// Whether region `seq` was left because a read failed while the
+    /// present head region was the head.
+    fn unread(&self, seq: u64) -> bool {
+        self.clean.unread.get(&seq) == Some(&self.head_in_use().seq)
     }
 
     fn live_in(&self, seq: u64) -> u64 {
@@ -274,7 +325,8 @@ impl Regions {
 
     /// The next victim (§R7.4): of the candidates, the one with the fewest
     /// live bytes, the lowest `seq` on a tie. A candidate is a closed
-    /// region at most half of whose bytes are live, that does not wait,
+    /// region whose live bytes are at most half of [`Self::cleanable`],
+    /// that does not wait, that no read failed in under this head region,
     /// that holds no blob or part still to name, that no step has left
     /// uncleaned in this pass (`left`), whose cleaning was not refused at
     /// its present live-byte count, and that was in use when the pass
@@ -292,7 +344,8 @@ impl Regions {
                 let live = self.live_in(seq);
                 (at_start.contains(&seq) || self.mutated(Mutation::CandidateClosedInPass))
                     && !self.waits(seq)
-                    && live.saturating_mul(2) <= self.written(p, seq, head_end)
+                    && live.saturating_mul(2) <= self.cleanable(p, seq, head_end)
+                    && !self.unread(seq)
                     && !self.holds_to_name(seq)
                     && (!left.contains(&seq) || self.mutated(Mutation::RefusedChosenAgain))
                     && (self.mutated(Mutation::RefusedRetriedEveryPass)
@@ -307,7 +360,8 @@ impl Regions {
     /// §R7.5's bound at the end of a pass that did not stop on a failure:
     /// the closed regions that were in use when the pass began (`at_start`),
     /// that do not wait, that no step left uncleaned, and that hold no blob
-    /// or part still to name, hold at most max(F, 2) times the live bytes.
+    /// or part still to name, hold at most max(F, 2) times the live bytes,
+    /// each counted at no more than an empty region's room.
     fn bound(
         &self,
         head_end: u64,
@@ -321,9 +375,10 @@ impl Regions {
                     && !self.waits(seq)
                     && !left.contains(&seq)
                     && !self.clean.refused.contains_key(&seq)
+                    && !self.unread(seq)
                     && !self.holds_to_name(seq)
             })
-            .map(|(p, seq)| self.written(p, seq, head_end))
+            .map(|(p, seq)| self.cleanable(p, seq, head_end))
             .sum();
         let live = self.live.total();
         let f = CLEAN_F.0.max(2 * CLEAN_F.1);
@@ -364,7 +419,7 @@ impl Regions {
             if self.waits(seq) {
                 out.0 += 1;
             }
-            if self.clean.refused.get(&seq) == Some(&self.live_in(seq)) {
+            if self.clean.refused.get(&seq) == Some(&self.live_in(seq)) || self.unread(seq) {
                 out.1 += 1;
             }
             if stream_seqs.contains(&seq) {
@@ -388,10 +443,21 @@ impl LogWriter {
         if !r.clean.on || r.clean.running || r.pending.is_some() || r.stopped.is_some() {
             return;
         }
+        // §R7.4: on a full volume each pass would fail again, and take
+        // another region or position.
+        if r.clean.full_at == Some(r.head_in_use().seq) && !r.mutated(Mutation::CleanOnFullVolume) {
+            return;
+        }
         let head_end = self.end_file();
         if !r.over(head_end) {
             return;
         }
+        // §R7.4: no pass while cleaning's own failures of the last hour are
+        // past the cap's limit.
+        if self.rg_mut().clean_failures_past_cap() {
+            return;
+        }
+        let r = self.rg();
         let victims_max = r.in_use.len() as u64;
         let at_start: BTreeSet<u64> = r.in_use.values().map(|u| u.seq).collect();
         self.rg_mut().clean.running = true;
@@ -421,6 +487,11 @@ impl LogWriter {
             if victims >= victims_max {
                 break PassEnd::VictimCap;
             }
+            // §R7.4: no region change can complete until the catalog shrinks,
+            // so the head region's room is left to the caller's commits.
+            if !r.mutated(Mutation::CleanWhileIndexTooLarge) && !r.next_index_fits(&self.catalog) {
+                break PassEnd::IndexTooLarge;
+            }
             victims += 1;
             let before = r.live_in(v);
             self.rg_mut().clean.victim = v;
@@ -443,6 +514,14 @@ impl LogWriter {
                     note(CleanNote::Refused);
                     trace(|| format!("clean: seq {v} left uncleaned: {e}"));
                 }
+                Err(Stop::Unread(e)) => {
+                    r.clean.bytes_cleaned += before.saturating_sub(after);
+                    let head = r.head_in_use().seq;
+                    r.clean.unread.insert(v, head);
+                    left.insert(v);
+                    note(CleanNote::Refused);
+                    trace(|| format!("clean: seq {v} left uncleaned, not read: {e}"));
+                }
                 Err(Stop::Failed(e)) => {
                     r.clean.bytes_cleaned += before.saturating_sub(after);
                     r.clean.last_failure = Some((r.clean.step, v, e.to_string()));
@@ -458,13 +537,17 @@ impl LogWriter {
         };
         let head_end = self.end_file();
         let r = self.rg_mut();
-        r.clean.running = false;
+        if end == PassEnd::Failed && r.enospc {
+            r.clean.full_at = Some(r.head_in_use().seq);
+        }
         r.clean.passes += 1;
         r.clean.most_victims = r.clean.most_victims.max(victims);
         let in_use: BTreeSet<u64> = r.in_use.values().map(|u| u.seq).collect();
         r.clean.cleaned.retain(|s| in_use.contains(s));
         r.clean.refused.retain(|s, _| in_use.contains(s));
-        let bound = (end != PassEnd::Failed).then(|| r.bound(head_end, &left, &at_start));
+        r.clean.unread.retain(|s, _| in_use.contains(s));
+        let whole = !matches!(end, PassEnd::Failed | PassEnd::IndexTooLarge);
+        let bound = whole.then(|| r.bound(head_end, &left, &at_start));
         if r.clean.violation.is_none() {
             r.clean.violation = match (&end, &bound) {
                 (PassEnd::VictimCap, _) => Some(format!(
@@ -477,10 +560,12 @@ impl LogWriter {
         r.clean.last = Some((end, victims, bound));
         trace(|| format!("clean: pass ended {end:?} after {victims} victims"));
         // Free what nothing keeps now: a victim no `Index` in the base's
-        // log names, and cold regions a cleaning closed.
+        // log names, and cold regions a cleaning closed. A failure here
+        // counts as the pass's (`count_failure`).
         if victims > 0 {
             self.free_unkept_cold();
         }
+        self.rg_mut().clean.running = false;
     }
 
     /// Clean the region `v` (§R7.4 steps 1 to 6).
@@ -491,7 +576,7 @@ impl LogWriter {
         self.refuse_restated_twice(v).map_err(Stop::Refused)?;
         // Step 2: its live WAL rows.
         self.rg_mut().clean.step = "rows";
-        let groups = self.carry_groups(v).map_err(|e| self.stop(e))?;
+        let groups = self.carry_groups(v).map_err(|e| self.read_stop(e))?;
         for g in groups {
             self.region_commit(&g).map_err(|e| self.stop(e))?;
         }
@@ -501,17 +586,40 @@ impl LogWriter {
         let blobs = self.blobs_in(v);
         let per_call = (self.carry_limit() / MOVE_ENTRY).max(1) as usize;
         for chunk in blobs.chunks(per_call) {
-            self.move_blobs(chunk).map_err(|e| self.stop(e))?;
-        }
-        // Step 4: its caller rows, one name at a time, and its documents.
-        self.rg_mut().clean.step = "caller rows";
-        for (source_id, name, through) in self.caller_names_in(v) {
-            self.carry_caller_rows(source_id, &name, through)
+            let items = self.read_blobs(chunk).map_err(|e| self.read_stop(e))?;
+            self.move_read_blobs(chunk, items)
                 .map_err(|e| self.stop(e))?;
         }
+        // Step 4: its caller rows, a `CarryCallerRows` for each name, and
+        // its documents, a `CarryDocument` for each revision, grouped into
+        // commits as step 2's are. An item that is refused or not read is
+        // left, the others are still moved, and the victim is left
+        // uncleaned after them.
+        self.rg_mut().clean.step = "caller rows";
+        let mut first_stop = None;
+        let mut ops = Vec::new();
+        for (source_id, name, through) in self.caller_names_in(v) {
+            match self.caller_rows_op(source_id, &name, through) {
+                Ok(op) => ops.push(op),
+                Err(e) => {
+                    first_stop.get_or_insert(self.read_stop(e));
+                }
+            }
+        }
+        self.carry_grouped(ops)?;
         self.rg_mut().clean.step = "documents";
+        let mut ops = Vec::new();
         for uuid in self.documents_in(v) {
-            self.carry_document(&uuid).map_err(|e| self.stop(e))?;
+            match self.document_op(&uuid) {
+                Ok(op) => ops.push(op),
+                Err(e) => {
+                    first_stop.get_or_insert(self.read_stop(e));
+                }
+            }
+        }
+        self.carry_grouped(ops)?;
+        if let Some(stop) = first_stop {
+            return Err(stop);
         }
         // Step 5: its parts that the newest `Index` names, written again
         // as new parts of their live entries, or stated inline, by the
@@ -519,10 +627,20 @@ impl LogWriter {
         let r = self.rg_mut();
         r.clean.step = "parts";
         let n = r.parts.len();
+        let before = r.parts.clone();
         r.parts.retain(|p| seq_of(p.body.offset) != v);
         if r.parts.len() != n {
             r.refresh_part_live();
-            self.prepare_parts().map_err(|e| self.stop(e))?;
+            if let Err(e) = self.prepare_parts() {
+                let stop = self.stop(e);
+                if matches!(stop, Stop::Refused(_)) {
+                    // Nothing is written: the old parts stay named.
+                    let r = self.rg_mut();
+                    r.parts = before;
+                    r.refresh_part_live();
+                }
+                return Err(stop);
+            }
             if self.rg().pending.is_some() {
                 return Err(Stop::Failed(Error::Message(
                     "a full sync while writing parts failed".into(),
@@ -536,8 +654,17 @@ impl LogWriter {
     /// A call's error as a cleaning's stop: a failed write or sync (an I/O
     /// error, or a change now owed) ends the pass; any other is a refusal
     /// with nothing of the call written.
-    fn stop(&self, e: Error) -> Stop {
-        let r = self.rg();
+    ///
+    /// A change that a call needed and could not start, with nothing
+    /// written in the head region (the next `Index` does not fit an empty
+    /// region, or the file cannot grow), is not owed for a cleaning: none
+    /// was when the pass began, and the caller's next commit may still fit
+    /// the head region.
+    fn stop(&mut self, e: Error) -> Stop {
+        let r = self.rg_mut();
+        if matches!(r.pending, Some(Pending::Leave { abandoned: false })) {
+            r.pending = None;
+        }
         if matches!(e, Error::Io { .. }) || r.pending.is_some() || r.stopped.is_some() {
             Stop::Failed(e)
         } else {
@@ -545,9 +672,47 @@ impl LogWriter {
         }
     }
 
-    /// The most bytes in one commit of a cleaning (§R7.4 steps 2 and 3):
+    /// Commit step 4's operations `ops`, in groups of at most
+    /// [`Self::carry_limit`] bytes; one larger is a commit of its own.
+    fn carry_grouped(&mut self, ops: Vec<Op<Vec<u8>>>) -> std::result::Result<(), Stop> {
+        let limit = self.carry_limit();
+        let one_each = self.rg().mutated(Mutation::CarryOneCommitEach);
+        let mut group: Vec<Op<Vec<u8>>> = Vec::new();
+        let mut bytes = 0u64;
+        for op in ops {
+            let n = carry_len(&op);
+            if !group.is_empty() && (one_each || bytes + n > limit) {
+                let g = std::mem::take(&mut group);
+                self.region_commit(&g).map_err(|e| self.stop(e))?;
+                bytes = 0;
+            }
+            group.push(op);
+            bytes += n;
+        }
+        if !group.is_empty() {
+            self.region_commit(&group).map_err(|e| self.stop(e))?;
+        }
+        Ok(())
+    }
+
+    /// The stop of a call that only reads and checks, with nothing of it
+    /// written: a read that failed, or a refusal.
+    fn read_stop(&self, e: Error) -> Stop {
+        if matches!(e, Error::Io { .. }) && !self.rg().mutated(Mutation::UnreadEndsPass) {
+            Stop::Unread(e)
+        } else if matches!(e, Error::Io { .. }) {
+            Stop::Failed(e)
+        } else {
+            Stop::Refused(e)
+        }
+    }
+
+    /// The most bytes in one commit of a cleaning (§R7.4 steps 2, 3 and 4):
     /// 4 MiB or half a region, whichever is less.
     fn carry_limit(&self) -> u64 {
+        if self.rg().mutated(Mutation::NoCarryLimit) {
+            return u64::MAX;
+        }
         CARRY_COMMIT_MAX.min(self.rg().region_bytes / 2)
     }
 
@@ -597,6 +762,16 @@ impl LogWriter {
                     continue;
                 };
                 let through = st.carry.map_or(newest, |(_, t)| t.max(newest));
+                // Refused before a row is read when the rows alone do not
+                // fit: a stream's live rows can be many regions.
+                if !r.mutated(Mutation::CarryReadsBeforeFitCheck) {
+                    self.check_commit_room(
+                        st.live
+                            .range(..=through)
+                            .map(|(_, l)| u64::from(l.row.len) + 32)
+                            .sum(),
+                    )?;
+                }
                 let mut rows = Vec::new();
                 let mut op_bytes = 64u64;
                 for (&ts, l) in st.live.range(..=through) {

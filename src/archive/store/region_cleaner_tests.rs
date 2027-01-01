@@ -1164,3 +1164,6 @@ fn a_pass_does_not_chase_its_own_copies() {
     assert!(t.w(|w| w.clean_violation()).is_none());
     t.checks(&want);
 }
+
+#[path = "region_cleaner_limits_tests.rs"]
+mod limits;

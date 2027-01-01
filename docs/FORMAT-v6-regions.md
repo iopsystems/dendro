@@ -1511,12 +1511,21 @@ region (§R7.2's first condition); a closed cold region may hold parts.
 While the bytes of regions in use exceed F times the live bytes (the
 *loop's test*, below), the writer cleans one closed region: of the
 candidates, the one with the fewest live bytes, the lowest `seq` on a
-tie. A *candidate* is a closed region at most half of whose bytes are
-live, that does not wait, that holds no blob or part the writer is
+tie. A *candidate* is a closed region whose live bytes are at most half
+of what is written in it, and at most half of its *room*, that does not
+wait, that holds no blob or part the writer is
 still to name (§R7.2: its live items are not all known yet), that no
 step has left uncleaned in the same pass, whose cleaning a call has
-not refused at its present live-byte count (below), and that was in use
-when the pass began. A region the pass itself closes (a cold region its
+not refused at its present live-byte count (below), in which no read of
+a cleaning has failed under the present base head region (below), and
+that was in use when the pass began. The room of a closed region is what
+an empty region of its role can hold: for a cold region, the region less
+its header block; for a head region, the region less its header block
+and an `Index` as long as the newest. A head region opens with an
+`Index`, which is not live. When that `Index` is half a region or more,
+a full head region with nothing dead in it is half live or less, and
+without the second limit cleaning would move its rows into the next such
+region after every commit. A region the pass itself closes (a cold region its
 copies fill, a head region its carries fill) holds what the pass has
 just written; a cold region closed small counts its 4 KiB header block
 among its bytes, so its copies can be half of them or less, and choosing
@@ -1561,8 +1570,11 @@ still exceed F times the live bytes, by up to what the waiting regions
 hold, until they are freed.
 
 Victims are cleaned after a commit's sync, one after another, until the
-test holds, no candidate is left, or a cleaning stops on a failure
-(below): a *cleaning pass*. A pass cleans at most as many victims as
+test holds, no candidate is left, a cleaning stops on a failure
+(below), or the next `Index`, as planned (§R3.1), does not fit an empty
+region: a *cleaning pass*. In the last case no region change can
+complete until the catalog shrinks, and the head region's room is left
+to the commits that can shrink it. A pass cleans at most as many victims as
 regions were in use at its start: every victim is chosen once in a pass
 (it waits, or it is left uncleaned), and a region the pass closes is not
 a candidate in it. The writer also stops a pass there, as a guard; the
@@ -1664,6 +1676,19 @@ fresh CRC. Later passes do not choose a refused victim again until its
 live-byte count changes (retention, say, removes the rows that did not
 fit): its cleaning would be refused again, and the pass would repeat
 the same reads for ever. Such a region is outside the bound of §R7.5.
+A carry whose rows alone do not fit is refused before any of them is
+read.
+
+A read of a cleaning that fails leaves the victim uncleaned in the same
+way, and the pass goes on. Later passes do not choose that victim again
+until the base head region changes, so a bad block costs one failed read
+per region change and does not stop the cleaning of other regions. Until
+then the region is outside the bound of §R7.5.
+
+A region change that a call of a cleaning needs, and that cannot start
+with nothing written in the head region (the next `Index` does not fit,
+or the file cannot grow), is not owed: the next commit goes to the head
+region if it fits there.
 
 A cleaning stops when one of its writes or syncs fails, such as a commit
 of step 2 or 4, a `Blobs` record's or the `MoveBlobs` commit's (step 3),
@@ -1708,6 +1733,23 @@ again. The new parts of victims already cleaned are not affected: the
 next `Index` names them, or drops them as §R3.1 says. A header or
 `Index` retry whose parts did not fail keeps its parts (§R6.3).
 
+A cleaning's failures never stop the writer: the caller's commits may
+all be succeeding, and a pass that spends the cap (§R6.3, "The cap")
+would take down a writer that works. The regions left and the positions
+held while a pass runs, the frees at its end included, are counted as
+the cap counts them, but in a count of their own; the cap's count holds
+the others, and only it stops the writer. A failure goes to the count
+of whatever runs when it happens: a change that a cleaning's failure
+left owed is made by the caller's next commit, and that commit's
+failures are the caller's. No pass starts while the cleaning count holds
+more than max(2, a quarter of the regions in use) within one hour, so
+in an hour cleaning consumes at most that many plus those of the one
+pass that took it past the limit, at most a region or position for each
+of its victims; with the cap's own limit, the regions failures consume
+in an hour are bounded by the two together. After a pass that ended on a
+failure, on a handle that has met `ENOSPC`, no pass starts until the
+base head region changes: on a full volume each pass would fail again.
+
 **Choice 6.** A `Writer` that is about to carry a stream's live rows for
 the third time seals the stream instead (as `maybe_seal` would at its
 `max_age`), so no row is rewritten more than twice. `ArchiveMut` has no
@@ -1736,9 +1778,14 @@ and whose cleaning was not refused (§R7.4), and that hold no blob or
 part the writer is still to name (§R7.2). If the pass ended because the
 loop's test holds, they hold at most F times the live bytes, since the
 test counts each of them whole. If it ended because no candidate is
-left, each of them is more than half live, so together they hold at
-most 2 times the live bytes. Either way they hold at most max(F, 2)
-times the live bytes: 2 times at F = 1.2. Between passes, and after one
+left, the live bytes of each are more than half of what is written in
+it, or more than half of its room (§R7.4). Count each at what is written
+in it or at its room, whichever is less: together they come to at most 2
+times the live bytes. Either way they come to at most max(F, 2) times
+the live bytes: 2 times at F = 1.2. What is written in a head region
+can exceed its room by its `Index` and its header block, which are not
+in this count. A pass that ended because the next `Index` does not fit
+has no bound. Between passes, and after one
 that stopped on a failure, they can hold more.
 
 Allocated bytes at that point are at most that, plus the head and the
