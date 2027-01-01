@@ -202,8 +202,8 @@ prerelease, but does not publish to crates.io.
   regions, is refused and left unchanged, and a larger `region_bytes`
   converts it. `Archive::snapshot_into` and
   `Archive::serialize` of a region file write a region file of the same
-  `region_bytes`, with each head region filled before the next; a linear
-  file still gives a linear file. Into a region file, these copies, the
+  `region_bytes`, with each head region filled before the next, and run
+  no cleaning pass; a linear file still gives a linear file. Into a region file, these copies, the
   conversion and `rewrite::copy_sources_into` and
   `copy_sources_into_as_copies` write rows first, segments in order of
   their last timestamp, and documents last, and a copy of a region file
