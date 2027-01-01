@@ -5716,15 +5716,18 @@ documents were carried, three rounds of each with a region change
 between: `snapshot_into`, `serialize`, and `copy_sources_into` into both
 layouts hold the contents the file had before.
 
-A review of the merged code reproduced two defects:
+Two defects were found in the merged code:
 
 - *A row operation was up to 256 KiB whatever room the head region had
   left.* So `snapshot_into`, `serialize` and a conversion refused rows
   that each fit, beside an `Index` grown near a region less 256 KiB:
   600 rows of 1,000 bytes after 250,000 clock offsets at 4 MiB regions
-  gave "a commit of 262192 bytes does not fit a region of 4194304 bytes
-  less the next Index", and caller rows under a name of 2 MiB less
-  50 KiB, which the `Index` and the operation each hold, gave "a commit
+  gave, in `snapshot_into`, "a commit of 262192 bytes does not fit a
+  region of 4194304 bytes less the next Index" (a v5 conversion of the
+  same offsets and rows, committed in one transaction, gave "a commit of
+  259160 bytes …"), and caller rows under a name of 2 MiB less
+  50 KiB, which the `Index` and the operation each hold, gave, in
+  `snapshot_into`, "a commit
   of 2305112 bytes does not fit a region of 4194304 bytes less the
   region change's Index of 2046376 bytes". Both batchers (`dense.rs`,
   `convert/mod.rs`) now halve a live-row or caller-row operation of more
