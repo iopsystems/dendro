@@ -5723,9 +5723,9 @@ Two defects were found in the merged code:
   that each fit, beside an `Index` grown near a region less 256 KiB:
   600 rows of 1,000 bytes after 250,000 clock offsets at 4 MiB regions
   gave, in `snapshot_into`, "a commit of 262192 bytes does not fit a
-  region of 4194304 bytes less the next Index" (a v5 conversion of the
-  same offsets and rows, committed in one transaction, gave "a commit of
-  259160 bytes …"), and caller rows under a name of 2 MiB less
+  region of 4194304 bytes less the next Index" for live rows, and "a
+  commit of 259160 bytes …" for caller rows, as a v5 conversion of the
+  same offsets and caller rows did; and caller rows under a name of 2 MiB less
   50 KiB, which the `Index` and the operation each hold, gave, in
   `snapshot_into`, "a commit
   of 2305112 bytes does not fit a region of 4194304 bytes less the
@@ -5761,7 +5761,7 @@ module doc of the region writer, which said cleaning was absent.
 |---|---|
 | `copy_tests::copies_of_a_cleaned_file_hold_the_contents_of_the_uncleaned_one` | a `CarryCallerRows` whose run the catalog does not add (red at "the source itself") |
 | `copy_size_tests::small_live_rows_beside_a_large_index_are_copied` | the batchers without halving ("a commit of 262192 bytes does not fit …") |
-| `copy_size_tests::small_caller_rows_beside_a_large_index_are_copied` | the same |
+| `copy_size_tests::small_caller_rows_beside_a_large_index_are_copied` | the same ("a commit of 259160 bytes …") |
 | `copy_size_tests::caller_rows_under_a_long_name_are_copied` | the same ("a commit of 2305112 bytes …") |
 | `copy_size_tests::a_v5_file_of_small_rows_beside_a_large_index_converts` | the conversion's batcher without halving ("a commit of 259160 bytes …") |
 | `copy_size_tests::a_row_that_fit_only_beside_a_small_index_is_not_copied` | `snapshot_into` not removing its temporary file on an error |
