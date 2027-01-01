@@ -543,9 +543,13 @@ fn a_snapshot_of_a_linear_file_is_linear() {
 
 /// A writer on `path` whose regions at positions 0 to `n - 1` each hold
 /// two small segments of their own stream `o<k>`, and nothing else live,
-/// and whose head, at position `n`, holds a live row.
+/// and whose head, at position `n`, holds a live row. Its cleaner is off:
+/// each such region is a candidate (§R7.4), and with the cleaner on the
+/// writer cleaned one while the fixture was built (seen), moving the
+/// blobs the tests free and reuse.
 fn old_regions(path: &Path, n: u32) -> (ArchiveMut, i64) {
     let mut db = ArchiveMut::create_with_layout(path, regions()).unwrap();
+    with_writer(&db, |w| w.set_cleaning_here(false));
     let id = db.insert_source(&meta(0)).unwrap();
     for k in 0..n {
         if k > 0 {
@@ -962,6 +966,8 @@ fn a_copy_releases_its_read_ahead_when_it_returns() {
 fn a_copy_reads_every_blob_ahead_oldest_region_first() {
     let (d, path) = tmp();
     let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+    // The regions hold what the test places in them: no cleaning moves it.
+    with_writer(&db, |w| w.set_cleaning_here(false));
     let a = db.insert_source(&meta(0)).unwrap();
     let b = db.insert_source(&meta(1)).unwrap();
     let doc = format!("\"{}\"", "d".repeat(4096));
@@ -1202,6 +1208,9 @@ fn a_copy_meets_a_freed_region_at_each_blob_it_reads() {
             for victim in 0..3u32 {
                 let (d, path) = tmp();
                 let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+                // Each region holds the stream the test frees: no
+                // cleaning moves it.
+                with_writer(&db, |w| w.set_cleaning_here(false));
                 let id = db.insert_source(&meta(0)).unwrap();
                 for k in 0..3u8 {
                     for q in 0..2u64 {
