@@ -8,7 +8,6 @@
 //! a single `?` per message — which is why they are here rather than argued.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use dendro::archive::{Archive, Faults, SegmentMeta, SourceMeta, WalRow};
 use dendro::segment::{EncodeContext, EncodeResult, Segment, SegmentEncoder};
