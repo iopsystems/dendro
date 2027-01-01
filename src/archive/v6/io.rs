@@ -249,6 +249,7 @@ pub(crate) mod test_io {
     }
 
     /// Every hook off.
+    #[cfg(feature = "write")]
     pub(crate) fn clear() {
         BAD_READS.with(|b| b.borrow_mut().clear());
         BAD_WRITES.with(|b| b.set((0, 0)));

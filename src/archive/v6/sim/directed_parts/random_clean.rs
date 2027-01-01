@@ -69,7 +69,11 @@ fn apply_model(m: &Model, ops: &[Op<Vec<u8>>]) -> Model {
                     m.rows.insert((stream_ix(x.stream_id), x.ts), x.row.clone());
                 }
             }
-            Op::RetireRows { stream_id, through_ts, .. } => {
+            Op::RetireRows {
+                stream_id,
+                through_ts,
+                ..
+            } => {
                 let i = stream_ix(*stream_id);
                 m.rows.retain(|k, _| k.0 != i || k.1 > *through_ts);
             }
@@ -189,7 +193,12 @@ fn sim(mode: CrashMode) -> Sim {
         last_ts: 5,
     };
     w.insert_segment(id, "s", 0, &m, &payload(0, 30)).unwrap();
-    let row = |s: &str| crate::archive::WalRow { stream: s.into(), ts: 1, wall_offset: 0, row: vec![9; 5] };
+    let row = |s: &str| crate::archive::WalRow {
+        stream: s.into(),
+        ts: 1,
+        wall_offset: 0,
+        row: vec![9; 5],
+    };
     w.insert_wal_rows(id, &[row("w"), row("x")]).unwrap();
     w.with_log_writer(|lw| {
         let s = lw.catalog().sources.values().next().unwrap();
@@ -250,7 +259,11 @@ impl Run {
         let src = self.s.src;
         let mut ops: Vec<Op<Vec<u8>>> = vec![];
         let (wid, xid) = WX.with(std::cell::Cell::get);
-        let pick = if self.rng.n(100) < 45 { 1000 + self.rng.n(20) } else { self.rng.n(100) };
+        let pick = if self.rng.n(100) < 45 {
+            1000 + self.rng.n(20)
+        } else {
+            self.rng.n(100)
+        };
         match pick {
             1000..=1012 => {
                 let mut rows = vec![];
@@ -266,7 +279,10 @@ impl Run {
                         row: payload(self.row_ts as u64, len),
                     });
                 }
-                ops = vec![Op::WalRows { source_id: src, rows }];
+                ops = vec![Op::WalRows {
+                    source_id: src,
+                    rows,
+                }];
             }
             1013..=1018 => {
                 let w = self.rng.n(4) == 0;

@@ -1137,7 +1137,7 @@ impl LogWriter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "write"))]
 impl LogWriter {
     /// The planned length of the next `Index`.
     pub(crate) fn plan_len_for_test(&self) -> u64 {
