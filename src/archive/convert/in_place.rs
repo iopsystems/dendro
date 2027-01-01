@@ -111,7 +111,8 @@ pub(crate) fn in_place(
         }
         let ours = sys::os(file.try_clone().map_err(io(&tmp, "reopen"))?);
         let w = LogWriter::create_on_as(sys::os(file), &tmp, faults.clone(), true, layout)?
-            .index_at_close_only();
+            .index_at_close_only()
+            .without_cleaning();
         let what = path.display().to_string();
         let mut first = true;
         super::copy_and_compare(

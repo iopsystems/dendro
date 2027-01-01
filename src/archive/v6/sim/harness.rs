@@ -211,6 +211,11 @@ pub struct Report {
     /// Region files: `MoveBlobs`, `CarryCallerRows` and `CarryDocument`
     /// commits acknowledged.
     pub cleaning: [u64; 3],
+    /// Region files: victims the writer's cleaner cleaned, left head
+    /// regions freed while the writer ran, cleaning passes that ended on a
+    /// failed write or sync, and victims whose cleaning was refused
+    /// (FORMAT-v6-regions §R7.4).
+    pub clean: [u64; 4],
     pub notes: Vec<String>,
 }
 
@@ -585,6 +590,7 @@ pub fn run(cfg: &Config, chooser: Box<dyn Chooser>, rng_seed: u64) -> Result<Rep
     report.trace = sched.trace();
     report.steps = sched.steps();
     report.parts = sched.parts();
+    report.clean = sched.clean();
     report.fs = fs.stats();
     report.crashes = sched.crashes();
     if env.cfg.layout != Layout::Linear && report.fs.shrinks > 0 {

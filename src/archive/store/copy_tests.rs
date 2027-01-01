@@ -435,6 +435,95 @@ fn a_snapshot_of_a_region_file_is_a_dense_region_file_with_its_contents() {
     assert_eq!(contents(&Archive::open(&a).unwrap()), want);
 }
 
+/// §R9 and §R7.4: a dense copy's writer does not clean, since its head
+/// regions must fill in order. The source, written with its own cleaner
+/// off, has 20,000 streams of one small row, so its `Index`, which is not
+/// live, is large beside the live bytes: the loop's test holds in a copy
+/// after its first region change. It also holds dead bytes from retired
+/// rows. A snapshot from a reader and from the
+/// writer, and `serialize`, run no cleaning pass (under the mutation
+/// `CopiesClean` they run some), and read back the same rows.
+#[test]
+fn a_dense_copy_of_a_file_with_dead_bytes_runs_no_cleaning_pass() {
+    use crate::archive::v6::writer::regions::PASSES_ON_THREAD;
+    let (d, path) = tmp();
+    let (db, id) = {
+        let _c = crate::archive::v6::writer::regions::no_cleaning();
+        let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+        let id = db.insert_source(&meta(0)).unwrap();
+        for a in (0..20_000).step_by(500) {
+            let rows: Vec<WalRow> = (a..a + 500)
+                .map(|k| WalRow {
+                    stream: format!("s{k:0>60}"),
+                    ts: 1,
+                    wall_offset: 0,
+                    row: vec![1; 4],
+                })
+                .collect();
+            db.insert_wal_rows(id, &rows).unwrap();
+        }
+        for k in 0..150 {
+            db.insert_wal_rows(
+                id,
+                &[WalRow {
+                    row: vec![2; 60 << 10],
+                    ..wal("big", k)
+                }],
+            )
+            .unwrap();
+        }
+        with_writer(&db, |w| {
+            let source_id = *w.catalog().sources.keys().next().unwrap();
+            let stream_id = w.catalog().sources[&source_id].stream_id("big").unwrap();
+            let op = crate::archive::v6::ops::Op::<Vec<u8>>::RetireRows {
+                source_id,
+                stream_id,
+                through_ts: 49,
+            };
+            w.commit(&[op]).unwrap();
+        });
+        (db, id)
+    };
+    let st = db.space_stats().unwrap().regions.unwrap();
+    assert!(
+        st.in_use_bytes > 2 * st.live_bytes,
+        "the source holds dead bytes: {st:?}"
+    );
+    let read = |a: &Archive| -> Vec<Vec<(i64, Vec<u8>)>> {
+        [
+            "big".to_string(),
+            format!("s{:0>60}", 0),
+            format!("s{:0>60}", 19_999),
+        ]
+        .iter()
+        .map(|n| {
+            a.live_wal(id, n)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.ts, r.row))
+                .collect()
+        })
+        .collect()
+    };
+    let src = Archive::open(&path).unwrap();
+    let want = read(&src);
+    assert_eq!(want[0].len(), 100);
+    let passes = || PASSES_ON_THREAD.with(std::cell::Cell::get);
+    let before = passes();
+    let a = d.path().join("a.dendro");
+    src.snapshot_into(&a).unwrap();
+    let b = d.path().join("b.dendro");
+    db.snapshot_into(&b).unwrap();
+    let image = src.serialize().unwrap();
+    assert_eq!(passes(), before, "a dense copy ran a cleaning pass");
+    for p in [&a, &b] {
+        let c = Archive::open(p).unwrap();
+        assert_eq!(read(&c), want);
+        assert!(c.verify(Depth::Full).unwrap().problems.is_empty());
+    }
+    assert_eq!(read(&Archive::open_bytes(image).unwrap()), want);
+}
+
 /// §R9, "A source in the linear layout gives a linear file": a snapshot
 /// of a linear file is linear, with the same contents.
 #[test]
@@ -454,9 +543,13 @@ fn a_snapshot_of_a_linear_file_is_linear() {
 
 /// A writer on `path` whose regions at positions 0 to `n - 1` each hold
 /// two small segments of their own stream `o<k>`, and nothing else live,
-/// and whose head, at position `n`, holds a live row.
+/// and whose head, at position `n`, holds a live row. Its cleaner is off:
+/// each such region is a candidate (§R7.4), and with the cleaner on the
+/// writer cleaned one while the fixture was built (seen), moving the
+/// blobs the tests free and reuse.
 fn old_regions(path: &Path, n: u32) -> (ArchiveMut, i64) {
     let mut db = ArchiveMut::create_with_layout(path, regions()).unwrap();
+    with_writer(&db, |w| w.set_cleaning_here(false));
     let id = db.insert_source(&meta(0)).unwrap();
     for k in 0..n {
         if k > 0 {
@@ -719,6 +812,68 @@ fn copy_sources_into_restarts_on_evicted() {
     assert_eq!(copied(&contents(&out)), copied(&now));
 }
 
+/// §R9 and §R7.4: copies from a file whose writer cleans while the copy
+/// reads. After the copy's first blob read the writer turns its cleaner
+/// on and changes region three times; each region of `old_regions` is a
+/// candidate, so the passes move their segments to a cold region and the
+/// changes free and reuse their positions. The copy reads what it needs
+/// or meets `Evicted` and starts again; either way it holds the writer's
+/// contents as of its last run.
+///
+/// Red under `HeadsWaitForOpen`.
+#[test]
+fn copies_while_the_sources_writer_cleans_hold_its_contents() {
+    for dense in [false, true] {
+        let (d, path) = tmp();
+        let (db, id) = old_regions(&path, 3);
+        let src = Archive::open(&path).unwrap();
+        let w = std::rc::Rc::new(std::cell::RefCell::new(db));
+        let w2 = w.clone();
+        let _h = hook(move |attempt, n, _| {
+            if (attempt, n) == (0, 1) {
+                let mut db = w2.borrow_mut();
+                with_writer(&db, |w| w.set_cleaning_here(true));
+                for k in 0..3 {
+                    with_writer(&db, |w| w.force_region_change());
+                    db.insert_wal_rows(id, &[wal("cpu", 300 + k)]).unwrap();
+                }
+            }
+        });
+        let got = if dense {
+            let a = d.path().join("a.dendro");
+            src.snapshot_into(&a).unwrap();
+            contents(&Archive::open(&a).unwrap())
+        } else {
+            let dst = d.path().join("dst.dendro");
+            let mut out = ArchiveMut::create_with_layout(&dst, regions()).unwrap();
+            out.transaction(|tx| {
+                crate::rewrite::copy_sources_into(
+                    &src,
+                    tx,
+                    &crate::rewrite::CopySpec::everything(),
+                    &Never,
+                )
+            })
+            .unwrap();
+            copied(&contents(&out))
+        };
+        let restarts = take_restarts();
+        let st = w.borrow_mut().space_stats().unwrap().regions.unwrap();
+        assert!(
+            st.cleanings >= 3,
+            "the writer cleaned during the copy: {st:?}"
+        );
+        let head = with_writer(&w.borrow(), |w| w.head_region()).0;
+        assert!(head < 3, "a cleaned region's position was reused: {head}");
+        // The copy's second read met a region freed and reused (seen: six
+        // cleanings, one restart, for each kind of copy).
+        assert_eq!(restarts, 1, "dense {dense}: {st:?}");
+        let now = contents(&Archive::open(&path).unwrap());
+        let now = if dense { now } else { copied(&now) };
+        assert_eq!(got, now);
+    }
+}
+
 /// Seals nothing, and on its first call, which comes while the copy
 /// stages the first source's live rows, frees and reuses the region that
 /// holds the second source's segment.
@@ -763,6 +918,10 @@ fn copy_sources_into_that_meets_evicted_after_staging_drops_what_it_staged() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("src.dendro");
     let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+    // Region 0 holds the segment the encoder frees: with the cleaner on, a
+    // pass at the region change below moved it to the head (seen), and the
+    // free then evicted nothing.
+    with_writer(&db, |w| w.set_cleaning_here(false));
     let first = db.insert_source(&meta(0)).unwrap();
     let id = db.insert_source(&meta(1)).unwrap();
     let m = SegmentMeta {
@@ -773,6 +932,8 @@ fn copy_sources_into_that_meets_evicted_after_staging_drops_what_it_staged() {
     db.insert_segment(id, "o", 0, &m, b"segment").unwrap();
     with_writer(&db, |w| w.force_region_change());
     db.insert_wal_rows(first, &[wal("cpu", 100)]).unwrap();
+    // Nothing moved the segment out of region 0, which the encoder frees.
+    assert_eq!(db.space_stats().unwrap().regions.unwrap().cleanings, 0);
     let src = Archive::open(&path).unwrap();
     take_restarts();
     let enc = FreesOnce {
@@ -873,6 +1034,8 @@ fn a_copy_releases_its_read_ahead_when_it_returns() {
 fn a_copy_reads_every_blob_ahead_oldest_region_first() {
     let (d, path) = tmp();
     let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+    // The regions hold what the test places in them: no cleaning moves it.
+    with_writer(&db, |w| w.set_cleaning_here(false));
     let a = db.insert_source(&meta(0)).unwrap();
     let b = db.insert_source(&meta(1)).unwrap();
     let doc = format!("\"{}\"", "d".repeat(4096));
@@ -1113,6 +1276,9 @@ fn a_copy_meets_a_freed_region_at_each_blob_it_reads() {
             for victim in 0..3u32 {
                 let (d, path) = tmp();
                 let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+                // Each region holds the stream the test frees: no
+                // cleaning moves it.
+                with_writer(&db, |w| w.set_cleaning_here(false));
                 let id = db.insert_source(&meta(0)).unwrap();
                 for k in 0..3u8 {
                     for q in 0..2u64 {

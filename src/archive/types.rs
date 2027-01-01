@@ -548,6 +548,27 @@ pub struct RegionSpaceStats {
     /// Positions held and not yet freed (§R6.3): after a header's write or
     /// sync failed, and a writer open's position of a change in progress.
     pub held_positions: u64,
+    /// Regions this handle has cleaned (§R7.4): each victim whose live
+    /// items it restated elsewhere, every step's commit synced.
+    pub cleanings: u64,
+    /// Live bytes this handle's cleanings moved out of their victims: for
+    /// each victim, its live-byte count when chosen less its count after,
+    /// for a cleaning that stopped or was refused as well.
+    pub bytes_cleaned: u64,
+    /// Closed regions that wait (§R7.4): cleaned by this handle, or holding
+    /// no live byte, and not yet freed (§R7.2 keeps them, usually until the
+    /// next region change). `in_use_bytes` counts them whole.
+    pub regions_waiting: u64,
+    /// Closed regions whose cleaning was refused (rows that do not fit one
+    /// commit, a document body that cannot be restated, or damage), or
+    /// where a read of a cleaning failed, under the present head region:
+    /// not chosen again until the head region changes. Outside §R7.5's
+    /// bound.
+    pub regions_uncleanable: u64,
+    /// Closed regions holding a stream's `rows_from` record, or its `carry`
+    /// record with no live row in it, which cleaning does not restate
+    /// (§R7.4 step 6): such a region may never be freed.
+    pub regions_with_stream_records: u64,
 }
 
 /// The archive file's size in pages. See [`Archive::page_stats`].
@@ -719,9 +740,14 @@ pub struct CopiedDocuments {
 /// later build until the regions layout becomes the only one; the option
 /// is then removed. The default is [`Layout::Linear`]. A region writer
 /// moves the oldest segments and the largest metadata of an `Index` that
-/// would be large into `Index` parts, in cold regions of their own. It
-/// does not clean, and while it runs it frees only the cold regions that
-/// nothing names, not a head region whose live count falls to zero. An
+/// would be large into `Index` parts, in cold regions of their own. After
+/// a commit's sync, while the regions in use hold more than 1.2 times the
+/// live bytes, it cleans: it restates elsewhere the live items of the
+/// closed region with the fewest live bytes, and then of the next. While
+/// it runs it frees a head or cold region once nothing in it is live and
+/// no `Index` it still depends on names it, usually at the next region
+/// change. The writer of `snapshot_into`, `serialize` or a conversion
+/// does not clean. An
 /// `Index` larger than an empty region once what can move is in parts is
 /// refused, and the writer then takes no further commit.
 /// A writer opened with one layout refuses a file of the other with

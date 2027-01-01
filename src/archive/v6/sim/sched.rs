@@ -252,6 +252,8 @@ struct S {
     wall_ns: i64,
     /// What a region writer did with `Index` parts, by [`PartEvent`].
     parts: [u64; 4],
+    /// What a region writer's cleaner did, by [`CleanEvent`].
+    clean: [u64; 4],
 }
 
 /// What a region writer did with an `Index` part, counted per run.
@@ -271,6 +273,27 @@ pub(crate) enum PartEvent {
 pub(crate) fn note_part(e: PartEvent) {
     if let Some((s, _)) = ctx() {
         s.lock().parts[e as usize] += 1;
+    }
+}
+
+/// What a region writer's cleaner did (FORMAT-v6-regions §R7.4), counted
+/// per run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CleanEvent {
+    /// A victim's cleaning completed.
+    Cleaned = 0,
+    /// A left head region was freed while the writer ran.
+    HeadFreed = 1,
+    /// A cleaning pass ended on a failed write or sync.
+    PassFailed = 2,
+    /// A victim's cleaning was refused.
+    Refused = 3,
+}
+
+/// Count `e` in the calling task's run; nothing outside a run.
+pub(crate) fn note_clean(e: CleanEvent) {
+    if let Some((s, _)) = ctx() {
+        s.lock().clean[e as usize] += 1;
     }
 }
 
@@ -463,6 +486,7 @@ impl Sched {
                 rng: Seeded::new(rng_seed),
                 wall_ns: 1_700_000_000_000_000_000,
                 parts: [0; 4],
+                clean: [0; 4],
             }),
             cv: Condvar::new(),
             fs,
@@ -487,6 +511,11 @@ impl Sched {
 
     pub(crate) fn steps(&self) -> u64 {
         self.lock().steps
+    }
+
+    /// The cleaner's events, by [`CleanEvent`].
+    pub(crate) fn clean(&self) -> [u64; 4] {
+        self.lock().clean
     }
 
     /// The parts written, rewritten, died and cold regions freed.

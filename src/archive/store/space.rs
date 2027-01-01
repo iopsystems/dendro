@@ -613,6 +613,11 @@ impl ArchiveMut {
                 regions_abandoned: r.regions_abandoned,
                 punch_failed: r.punch_failed,
                 held_positions: r.held_positions,
+                cleanings: r.cleanings,
+                bytes_cleaned: r.bytes_cleaned,
+                regions_waiting: r.regions_waiting,
+                regions_uncleanable: r.regions_uncleanable,
+                regions_with_stream_records: r.regions_with_stream_records,
             }),
         })
     }

@@ -414,7 +414,8 @@ pub(super) fn serialize(db: &Archive) -> Result<Vec<u8>> {
     let layout = layout_of(db);
     db.restarting(|db| {
         let mut w = LogWriter::create_in_memory_as("<memory>", Faults::none(), layout)?
-            .index_at_close_only();
+            .index_at_close_only()
+            .without_cleaning();
         copy(db, &mut w, Layout::Streams, None)?;
         w.close_in_place()?;
         Ok(w.into_memory().expect("an in-memory writer"))
@@ -436,7 +437,9 @@ pub(super) fn snapshot_into(db: &Archive, dest: &Path) -> Result<()> {
     let result = db
         .restarting(|db| {
             let _ = std::fs::remove_file(&tmp);
-            let mut w = LogWriter::create_as(&tmp, Faults::none(), layout)?.index_at_close_only();
+            let mut w = LogWriter::create_as(&tmp, Faults::none(), layout)?
+                .index_at_close_only()
+                .without_cleaning();
             copy(db, &mut w, Layout::Streams, None)?;
             w.close()
         })

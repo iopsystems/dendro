@@ -253,6 +253,18 @@ impl Regions {
         }
     }
 
+    /// Whether an `Index` planned at `len` bytes fits an empty region beside
+    /// a marker.
+    fn planned_fits(&self, len: u64) -> bool {
+        len.saturating_add(INDEX_SLACK + MARKER_LEN) <= self.region_bytes - HEADER_BLOCK
+    }
+
+    /// Whether the next `Index` of `catalog`, as planned, fits an empty
+    /// region: when it does not, no region change can complete.
+    pub(super) fn next_index_fits(&self, catalog: &Catalog) -> bool {
+        self.planned_fits(self.plan(catalog).len)
+    }
+
     /// The writer's parts `keep`, then the new parts `new` at `refs`.
     fn named_with<'a>(
         &'a self,
@@ -492,8 +504,7 @@ impl LogWriter {
     /// not move (§R3.1) is too large. The change it is for stays owed.
     pub(super) fn prepare_parts(&mut self) -> Result<()> {
         let plan = self.rg().plan(&self.catalog);
-        let room = self.rg().region_bytes - HEADER_BLOCK;
-        if plan.len.saturating_add(INDEX_SLACK + MARKER_LEN) > room {
+        if !self.rg().planned_fits(plan.len) {
             let r = self.rg_mut();
             if r.pending.is_none() {
                 r.pending = Some(super::Pending::Leave { abandoned: false });
@@ -721,6 +732,9 @@ impl LogWriter {
         let (start, region_bytes) = (self.rg().start(p), self.rg().region_bytes);
         if self.media.len_now()? < start + region_bytes {
             if let Err(e) = self.media.grow_to(&self.faults, start + region_bytes) {
+                if !self.rg().mutated(Mutation::ColdGrowthNotCounted) {
+                    self.rg_mut().clean.growth_failed = true;
+                }
                 self.cold_failed(&e);
                 return Err(e);
             }
@@ -738,6 +752,7 @@ impl LogWriter {
             prev: None,
         };
         r.free.remove(&p);
+        r.cancel_punches(p);
         let mut sync_failed = false;
         let written = self
             .media
@@ -775,11 +790,14 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Free the closed cold regions that nothing keeps (§R7.2): not named
-    /// by the catalog, nor by an `Index` in the base's log or of a change
-    /// in progress, nor holding a part the writer holds for the next
-    /// `Index`. A full sync first makes the commits that removed their
-    /// items durable; then §R7.3.
+    /// Free the closed regions that nothing keeps (§R7.2), cold regions
+    /// and left head regions alike: not named by the catalog, nor by an
+    /// `Index` in the base's log or of a change in progress (the `Index`
+    /// hold), nor holding a part the writer holds for the next `Index` or
+    /// a blob still to name. Nothing is freed while a change is owed or in
+    /// progress. A full sync first makes the commits that removed their
+    /// items durable, and for a left head region the base's `Index`, which
+    /// is later than it; then §R7.3.
     pub(super) fn free_unkept_cold(&mut self) {
         let r = self.rg();
         if r.pending.is_some() {
@@ -788,7 +806,6 @@ impl LogWriter {
             return;
         }
         let mut keep = catalog_seqs(&self.catalog);
-        keep.extend(r.index_named.iter().copied());
         keep.extend(r.log_parts.keys().map(|&b| seq_of(b)));
         if !r.mutated(Mutation::UnnamedPartsFree) {
             keep.extend(r.parts.iter().map(|p| seq_of(p.body.offset)));
@@ -796,17 +813,40 @@ impl LogWriter {
         if !r.mutated(Mutation::UnnamedBlobsFree) {
             keep.extend(r.to_name.iter().copied());
         }
+        let held = |seq: &u64| r.index_named.contains(seq);
         let open = r.cold.map(|c| c.position);
         let victims: Vec<u32> = r
             .in_use
             .iter()
             .filter(|(&p, u)| {
-                u.role == Role::Cold && Some(p) != open && p != r.head && !keep.contains(&u.seq)
+                let kind = match u.role {
+                    Role::Cold => !held(&u.seq),
+                    Role::Head => {
+                        r.clean.free_heads
+                            && !r.mutated(Mutation::HeadsWaitForOpen)
+                            && (r.mutated(Mutation::HeadIgnoresIndexHold) || !held(&u.seq))
+                    }
+                    Role::Tombstone => false,
+                };
+                kind && Some(p) != open && p != r.head && !keep.contains(&u.seq)
             })
             .map(|(&p, _)| p)
             .collect();
         if victims.is_empty() || self.full_sync().is_err() {
             return;
+        }
+        let heads = victims
+            .iter()
+            .filter(|p| {
+                self.rg()
+                    .in_use
+                    .get(p)
+                    .is_some_and(|u| u.role == Role::Head)
+            })
+            .count();
+        trace(|| format!("free while running: {victims:?}, {heads} of them head regions"));
+        for _ in 0..heads {
+            super::cleaner::note(super::cleaner::CleanNote::HeadFreed);
         }
         self.free_positions(&victims);
     }
@@ -1100,5 +1140,13 @@ impl LogWriter {
     #[cfg(test)]
     pub(crate) fn set_region_end_for_test(&mut self, seq: u64, end: u64) {
         self.rg_mut().ends.insert(seq, end);
+    }
+}
+
+#[cfg(all(test, feature = "write"))]
+impl LogWriter {
+    /// The planned length of the next `Index`.
+    pub(crate) fn plan_len_for_test(&self) -> u64 {
+        self.rg().plan(&self.catalog).len
     }
 }

@@ -759,6 +759,9 @@ fn a_change_whose_failed_index_landed_keeps_its_parts() {
 /// the region change after which none does.
 #[test]
 fn a_rewritten_parts_region_is_kept_until_the_next_region_change() {
+    // The test names the old cold region's position, which a cleaning
+    // would reuse once it is freed.
+    let _c = crate::archive::v6::writer::regions::no_cleaning();
     let (_l, mut r) = with_parts();
     let old_cold = cold_regions(&r)[0];
     r.w(|w| w.close_cold_for_test());

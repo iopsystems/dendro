@@ -806,6 +806,10 @@ fn with_an_unkept_cold_region() -> (ColdCap, Sim, u32) {
 /// returns an error, and the full sync is the last before the `Index`'s).
 #[test]
 fn a_failed_full_sync_before_a_free_leaves_the_head_region_before_the_index() {
+    // With the cleaner on, the pass after the first commit cleans the
+    // cold region of parts before the unkept one, frees the unkept one
+    // and reuses its position for the rewritten parts.
+    let _c = crate::archive::v6::writer::regions::no_cleaning();
     let setup = |s: &Sim| {
         for q in 301..340 {
             s.put(q, 8);
@@ -985,6 +989,10 @@ fn failed_syncs_at_the_open_that_frees_an_unlisted_cold_region() {
 /// says so, as the count of regions abandoned does.
 #[test]
 fn prev_abandoned_after_a_failed_full_sync_in_a_change() {
+    // With the cleaner on, a pass cleans a cold region of parts after the
+    // commit: its syncs come before the one this test fails, and it frees
+    // the unkept region in place of the change.
+    let _c = crate::archive::v6::writer::regions::no_cleaning();
     use crate::archive::v6::region::Vector;
     let mut reached = 0;
     for n in 1..9 {

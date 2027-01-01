@@ -1472,6 +1472,14 @@ of the region could read the old header, over zeros, after such an
 eviction, and report `Corrupt` (§R8.3). A region whose old header can
 read again was never punched, so its bytes are still its old use's.
 
+A punch queued for a region's use (the zeros ahead and unused tail of a
+left head region, §R6.3 step 4) is keyed by its byte range, not by the
+region's `seq`. It is dropped when the region is freed, and when its
+position is taken by a new header: run after the position's next use
+began, it would remove that use's records. The free's own punch covers
+the range when the tombstone's sync returns, and a region whose
+tombstone fails is not punched at all.
+
 A tombstone costs one 4 KiB write and keeps one 4 KiB block allocated
 per free region; the full sync is one per batch of frees (a cleaning
 pass, a region change that ends §R7.2's `Index` hold, a writer open), after the full sync that made the freeing commits
@@ -1505,10 +1513,25 @@ region (§R7.2's first condition); a closed cold region may hold parts.
 While the bytes of regions in use exceed F times the live bytes (the
 *loop's test*, below), the writer cleans one closed region: of the
 candidates, the one with the fewest live bytes, the lowest `seq` on a
-tie. A *candidate* is a closed region at most half of whose bytes are
-live, that does not wait, that holds no blob or part the writer is
-still to name (§R7.2: its live items are not all known yet), and that
-step 2 has not left uncleaned in the same pass.
+tie. A *candidate* is a closed region whose live bytes are at most half
+of what is written in it, and at most half of its *room*, that does not
+wait, that holds no blob or part the writer is
+still to name (§R7.2: its live items are not all known yet), that no
+step has left uncleaned in the same pass, that an earlier refusal does
+not still leave (below), in which no read of
+a cleaning has failed under the present base head region (below), and
+that was in use when the pass began. The room of a closed region is what
+an empty region of its role can hold: for a cold region, the region less
+its header block; for a head region, the region less its header block
+and an `Index` as long as the newest. A head region opens with an
+`Index`, which is not live. When that `Index` is half a region or more,
+a full head region with nothing dead in it is half live or less, and
+without the second limit cleaning would move its rows into the next such
+region after every commit. A region the pass itself closes (a cold region its
+copies fill, a head region its carries fill) holds what the pass has
+just written; a cold region closed small counts its 4 KiB header block
+among its bytes, so its copies can be half of them or less, and choosing
+it would move the same copies again, into the next such region.
 
 A closed region *waits* while either of these holds:
 
@@ -1549,12 +1572,21 @@ still exceed F times the live bytes, by up to what the waiting regions
 hold, until they are freed.
 
 Victims are cleaned after a commit's sync, one after another, until the
-test holds, no candidate is left, or a cleaning stops on a failure
-(below): a *cleaning pass*.
+test holds, no candidate is left, a cleaning stops on a failure
+(below), or the next `Index`, as planned (§R3.1), does not fit an empty
+region: a *cleaning pass*. In the last case no region change can
+complete until the catalog shrinks, and the head region's room is left
+to the commits that can shrink it. A pass cleans at most as many victims as
+regions were in use at its start: every victim is chosen once in a pass
+(it waits, or it is left uncleaned), and a region the pass closes is not
+a candidate in it. The writer also stops a pass there, as a guard; the
+simulation reports a pass that reaches it as a violation.
 
 To clean a victim:
 
 1. If it is a head region and no `Index` after it is durable, write one.
+   A closed head region always has one in a running writer: the base's
+   opening `Index`, synced when the base became the base, is after it.
 2. Restate its live WAL rows in the head with `CarryRows` (§3.2, one
    operation per stream, `through_ts` at the stream's newest row in the
    victim). §3.2 is unchanged: a carry supersedes every row of the stream
@@ -1564,25 +1596,47 @@ To clean a victim:
    in FORMAT-v6 §10.4. Restating only the victim's rows would drop the
    stream's older live rows held in other regions, and a later carry with
    a lower `through_ts` would be refused. Operations are grouped into
-   commits of at most 4 MiB or half a region where streams allow. One
+   commits of at most 4 MiB, half a region, or what an empty region
+   holds beside an `Index` as long as the newest and a marker, whichever
+   is least, where streams allow (the *group limit*): without the last,
+   carries that each fit would be grouped, beside a large `Index`, into
+   a commit that does not. The writer reads one operation at a time and
+   commits the group before an operation that would take it past the
+   limit, and when the group reaches it, so a cleaning holds at most one
+   group and one operation in memory. A group that is refused is
+   committed one operation at a time. One
    stream's carry cannot be split, since a second carry of it would
    supersede the first's rows, so one stream's operation is a commit of
    its own when it is larger, up to an empty region's room. A victim
    holding rows of a stream whose carry does not fit even that is not
    cleaned: the `Writer` seals the stream instead (as choice 6 does), and
    `ArchiveMut`, which cannot seal, leaves the region until retention
-   frees it. Such regions are outside the bound of §R7.5.
+   frees it. Such regions are outside the bound of §R7.5. Before step 2
+   reads a row, the writer checks that the carry of every stream and
+   name with live rows in the victim fits (step 4), and refuses the
+   victim, with nothing written, if one does not: a stream's size comes
+   from the catalog, a name's from the framing and meta of its runs,
+   which are read.
 3. Copy its live segment blobs (data and caller index), verbatim, into the
    open cold region, in order of `last_ts`, in `Blobs` records of at most
    4 MiB or half a region, whichever is less (one blob alone when larger).
    Sync. Then commit `MoveBlobs` in the head naming each blob's new place.
+   The blobs are split over as many `MoveBlobs` as their commits need,
+   each of at most the group limit of entries, and of at most 4 MiB or
+   half a region of blobs, read before it is written (one blob alone when
+   larger); unlike a carry, a move can be split.
 4. Restate its live caller rows with `CarryCallerRows` and every
    document revision whose body it holds with `CarryDocument` (§R7.8).
    As in step 2, one name's `CarryCallerRows` cannot be split over
    commits, since a second one would supersede the first's rows: a
    name's live rows at or below `through_ts` must fit one commit, up to
-   an empty region's room (§R6.2). If they do not, the call is refused
-   with nothing changed, and the victim is not cleaned.
+   an empty region's room (§R6.2). If they do not, the victim is refused
+   before step 2, with nothing written (step 2), and is not cleaned. The
+   operations are grouped into commits under the group limit, as in
+   step 2, the caller rows' first and the documents' after them; one
+   larger is a commit of its own. A name or document whose operation is
+   refused, or whose read fails, is left out of its group and the others
+   are still restated; the victim is then left uncleaned after them.
 5. Write each part it holds that the newest `Index` names again, as a
    new part of its live entries (§R3.1's rewrite), into the open cold
    region, and sync. The next `Index` (§R4 says when one is written)
@@ -1628,9 +1682,57 @@ To clean a victim:
    and at nothing after that, or from the start if it held no part.
    §R7.5 says what a victim that is never freed leaves in the file.
 
+A call that is refused, because what it would write does not fit or
+because what it reads does not match its CRC, leaves the victim
+uncleaned for the rest of the pass, and the pass goes on with the next
+candidate. A refusal writes nothing of its own call, and the victim's
+other items are still moved, by the other calls of the same step and by
+the later steps up to step 4, as those of earlier calls may already be.
+Step 5 is not done. The victim keeps the items refused and its parts,
+and does not wait by the first item of *waits*. The refusals are: a
+stream's carry (step 2) or a name's `CarryCallerRows` (step 4) that does
+not fit an empty region; a document revision that is not the first with
+its uuid (no `CarryDocument` can restate its body); and a row, caller
+row, body or blob that does not match its CRC (`Corrupt`), so that damage
+is never restated under a fresh CRC. The first two are checked for every
+stream, name and revision of the victim before any step, and refuse it
+with nothing written; the last is met as each item is read. Later passes
+do not choose a refused victim again until the base head region changes:
+while nothing changes its cleaning would be refused again, and a
+refusal can come after large reads (a row that does not match its CRC,
+after the rows before it), which a pass at every commit would repeat.
+The victim's own live-byte count is not part of the test. A victim is
+at most half live, so what makes a carry too large is mostly rows in
+other regions, and retention can remove those, or the item that does
+not match its CRC, with the victim's count unchanged. A retry for each
+head region costs at most one cleaning's reads for each region's worth
+of writes. Until then the region is outside the bound of §R7.5. Whether
+each stream's and name's carry fits is checked before the victim's first
+row is read, so a stream or name with many regions of live rows costs no
+row reads at a pass that meets it. A name's check reads the framing and
+meta of the records that hold its runs, each record once for all the
+victim's names, and step 4 reads them again, once for each batch of
+names whose carries together fit a commit.
+
+A read of a cleaning that fails leaves the victim uncleaned in the same
+way, and the pass goes on. Later passes do not choose that victim again
+until the base head region changes, so a bad block costs one failed read
+per region change and does not stop the cleaning of other regions. Until
+then the region is outside the bound of §R7.5.
+
+A region change that a call of a cleaning needs, and that cannot start
+with nothing written in the head region (the next `Index` does not fit,
+or the file cannot grow), is not owed: the next commit goes to the head
+region if it fits there.
+
 A cleaning stops when one of its writes or syncs fails, such as a commit
 of step 2 or 4, a `Blobs` record's or the `MoveBlobs` commit's (step 3),
-or a part's (step 5). The cleaning pass ends with it. The next pass,
+or a part's (step 5). The cleaning pass ends with it. A write that fails
+after one of a cleaning's commits synced (the sync marker after it,
+§R2.5) leaves the head region as any failed write does; the commit
+returned, so the cleaning stops before its next call, which would make
+the owed change and go on in a new region, and the pass ends. After the
+cleaning's last commit, that cleaning is complete, and its victim waits. The next pass,
 after a later commit's sync, may choose the victim again. The victim
 keeps the live items that no synced commit of this cleaning has moved,
 and does not wait by the first item of *waits*, since steps 2 to 5 are
@@ -1668,6 +1770,39 @@ again. The new parts of victims already cleaned are not affected: the
 next `Index` names them, or drops them as §R3.1 says. A header or
 `Index` retry whose parts did not fail keeps its parts (§R6.3).
 
+A cleaning's failures never stop the writer: the caller's commits may
+all be succeeding, and a pass that spends the cap (§R6.3, "The cap")
+would take down a writer that works. The regions left and the positions
+held while a pass runs, the frees at its end included, are counted as
+the cap counts them, but in a count of their own; the cap's count holds
+the others, and only it stops the writer. A failure goes to the count
+of whatever runs when it happens: a change that a cleaning's failure
+left owed is made by the caller's next commit, and that commit's
+failures are the caller's. No pass starts while the cleaning count holds
+more than max(2, a quarter of the regions in use) within one hour, so
+in an hour cleaning consumes at most that many plus those of the one
+pass that took it past the limit. One pass consumes at most two regions
+or positions. What ends it is a failed write or sync of a cleaning's
+own calls (above), or any failure that leaves a change owed, and that
+failure takes at most the open cold region or a position held for a
+header (a cold region's, or a head region's when a carry needs a region
+change), and the head region, which a failed sync or marker leaves. A
+failure in the frees that a region change makes inside the pass (the
+full sync before them, a tombstone, or the full sync after them, §R7.3)
+does not end it: the position being freed is free either way, not
+punched when its tombstone's write or the sync after it failed, and no
+other region is consumed, unless the failed sync leaves the head region
+because that region held bytes written after its last record whose sync
+returned. A change is then owed, and the cleaning stops before its next
+call. A pass whose failure left a change owed frees nothing; the frees
+at the end of any other pass take at most the head region, when their
+full sync fails. With the cap's own limit, the regions failures consume in
+an hour are bounded by the two together. After a pass that ended on a
+failure, on a handle that has met `ENOSPC` or in a pass that met a
+failed growth of the file, whatever its error (a file size limit, say),
+no pass starts until the base head region changes: each pass would fail
+again.
+
 **Choice 6.** A `Writer` that is about to carry a stream's live rows for
 the third time seals the stream instead (as `maybe_seal` would at its
 `max_age`), so no row is rewritten more than twice. `ArchiveMut` has no
@@ -1690,25 +1825,39 @@ of its start, so the head region is allocated whole: the floor on
 allocated bytes is about one region, whatever is live.
 
 Bound on allocated bytes, at the end of a cleaning pass that did not
-stop on a failure (§R7.4). Take the closed regions (§R7.4) that do not
-wait, that step 2 did not leave uncleaned, and that hold no blob or part
-the writer is still to name (§R7.2). If the pass ended because the
+stop on a failure (§R7.4). Take the closed regions (§R7.4) that were in
+use when the pass began, that do not wait, that no step left uncleaned
+and whose cleaning was not refused (§R7.4), and that hold no blob or
+part the writer is still to name (§R7.2). If the pass ended because the
 loop's test holds, they hold at most F times the live bytes, since the
 test counts each of them whole. If it ended because no candidate is
-left, each of them is more than half live, so together they hold at
-most 2 times the live bytes. Either way they hold at most max(F, 2)
-times the live bytes: 2 times at F = 1.2. Between passes, and after one
+left, the live bytes of each are more than half of what is written in
+it, or more than half of its room (§R7.4). Count each at what is written
+in it or at its room, whichever is less: together they come to at most 2
+times the live bytes. Either way they come to at most max(F, 2) times
+the live bytes: 2 times at F = 1.2. What is written in a head region
+can exceed its room by its `Index` and its header block, which are not
+in this count. A pass that ended because the next `Index` does not fit
+has no bound. Between passes, and after one
 that stopped on a failure, they can hold more.
 
 Allocated bytes at that point are at most that, plus the head and the
 open cold region (the head's zeros ahead included), plus, whole, the
-regions that wait and the closed regions that hold a blob or part the
-writer is still to name, plus a header block per region in use and a
+regions that wait, the closed regions that hold a blob or part the
+writer is still to name, and the regions the pass itself closed, plus a
+header block per region in use and a
 tombstone block per free region (§R7.3). Outside this count are the
-regions step 2 leaves, the positions held for a change (§R6.3, "Held
+regions a refused cleaning leaves (§R7.4), the positions held for a change (§R6.3, "Held
 positions"), and what stays allocated because a punch failed (§R7.3,
 §R6.3 step 4, §R6.5), was withheld after `ENOSPC` (§R7.6), or was not
 reached before the writer was killed (§R12).
+
+The regions a pass closes are a term of their own. They hold what the
+pass copied, live when it was copied, and what commits between its
+victims wrote; they are not candidates in that pass (§R7.4), so no
+half-live argument covers them, and a small region can be half live or
+less with nothing dead in it, its header block and `Index` counted among
+its bytes. The next pass counts them as it counts any closed region.
 
 The waiting regions are a term of their own. The loop's test counts them
 only at their live parts' bytes, so F does not bound them: when the test
@@ -1817,6 +1966,18 @@ the carry fields go; added are `region_bytes`, `regions_in_file`,
 `bytes_cleaned`, `regions_abandoned`, `punch_failed`. A reader handle
 reports the same from its view (rezolus's tests and status read a reader).
 
+`cleanings` counts the victims this handle cleaned (steps 2 to 6
+complete); `bytes_cleaned` the live bytes its cleanings moved out of
+their victims, each victim's live-byte count when chosen less its count
+after, for a cleaning that stopped or was refused as well. The writer
+also reports `held_positions` (§R6.3), and the closed regions outside
+the bound of §R7.5 by kind: `regions_waiting` (§R7.4, *waits*),
+`regions_uncleanable` (a refused cleaning, or a read of a cleaning
+that failed, under the present base head region), and
+`regions_with_stream_records` (a region holding a
+stream's `rows_from` record, or its `carry` record with no live row,
+which cleaning does not restate, §R7.4 step 6).
+
 `in_use_bytes` is the sum, over the regions in use, of the bytes from
 each region's start to the end of what is written in it (for a head
 region, the end of its log). A region that waits (§R7.4) is in use until
@@ -1895,7 +2056,9 @@ records of at most 4 MiB or half a region, whichever is less (one blob
 alone when larger), opening a cold region when none is open or a record
 does not fit, syncs, then commits the `MoveBlobs`. A blob that does not
 exist, or that does not fit an empty cold region, is refused before
-anything is written. The carries read what they restate from the file,
+anything is written, and so is a list whose commit would not fit an
+empty region (§R6.2): refused after its blobs were written, each retry
+would leave more dead copies in cold regions. The carries read what they restate from the file,
 check each caller row and body against its CRC, and commit it; one that
 does not match is refused (`Corrupt`) with nothing committed, since
 restated under a fresh CRC it would read as sound from then on. Failures are §R7.4's: a failed `Blobs` write or sync
@@ -2769,7 +2932,12 @@ it gone. Both are `Evicted`.
   first names them. Copies read regions oldest `seq` first and restart on
   `Evicted`, three runs in all. `snapshot_into` and `serialize` of a
   region file write a region file with its `region_bytes`, and of a linear
-  file a linear file; `copy_sources_into*` write the destination's layout,
+  file a linear file. The writer of `snapshot_into`, `serialize` and a
+  conversion does not clean (§R7.4): a cleaning would move what the copy
+  has written out of the order its head regions fill in, and the copy
+  writes none of its source's dead bytes. `copy_sources_into*` commit
+  through the caller's writer, which cleans after the commit as after any
+  other. `copy_sources_into*` write the destination's layout,
   and a conversion in place the layout its writer is opened with. A copy
   of a region file is whole regions, at least one. Rows and caller rows
   come before the segments. `snapshot_into`, `serialize` and a conversion

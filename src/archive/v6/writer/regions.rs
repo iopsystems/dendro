@@ -1,5 +1,5 @@
-//! The writer of region files (FORMAT-v6-regions §R6, §R7.1 to §R7.3,
-//! §R7.5, §R7.7): create, filling a head region with zeros kept ahead of
+//! The writer of region files (FORMAT-v6-regions §R6, §R7.1 to §R7.5,
+//! §R7.7): create, filling a head region with zeros kept ahead of
 //! its log, region change with its retries and held positions, leaving a
 //! region after a failed write or sync, writer open, close, and the live
 //! bytes of each region in use.
@@ -14,14 +14,17 @@
 //! region's log names, by an inline reference or a part, stays in use
 //! until the next region change (§R7.2, the `Index` hold).
 //!
+//! After each commit's sync the writer runs a cleaning pass (§R7.4, the
+//! `cleaner` submodule, with the operations it writes in `clean.rs`), and
+//! it frees closed regions that nothing keeps, left head regions and cold
+//! regions alike, while it runs (§R7.2).
+//!
 //! The writer writes through [`Media`], so a region file can be built in
 //! memory too (`serialize`, FORMAT-v6-regions §R9). A dense copy sizes its
 //! commits to the head region's room ([`LogWriter::region_batch_room`]), so
-//! that head regions fill in order.
+//! that head regions fill in order, and its writer does not clean.
 //!
-//! Absent: a cleaner that chooses regions (`clean.rs` holds the operations
-//! it writes), and freeing a head region whose live count falls to 0
-//! while the writer runs. A region change whose
+//! A region change whose
 //! `Index`, with what can move in parts moved, does not fit an empty
 //! region is refused before its header is written, on every attempt:
 //! commits that fit the head region are still written, and once one does
@@ -54,7 +57,14 @@ use crate::archive::v6::sys::{self, Durability, SpaceCall};
 use crate::error::{Error, Result};
 
 mod clean;
+mod cleaner;
 mod parts;
+
+#[cfg(test)]
+pub(crate) use cleaner::PASSES_ON_THREAD;
+#[cfg(any(test, feature = "test-support"))]
+#[allow(unused_imports)]
+pub(crate) use cleaner::{no_cleaning, set_cleaning, PassEnd};
 
 /// The zeros a head region keeps ahead of its log (§R7.5): a commit that
 /// ends within this of the zeros written so far writes this many more, or
@@ -118,6 +128,12 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    /// The live bytes of region `seq`, for tests.
+    #[cfg(all(test, feature = "write"))]
+    pub(crate) fn of_seq(&self, seq: u64) -> u64 {
+        self.by_seq.get(&seq).copied().unwrap_or(0)
+    }
+
     /// Count exactly the part records `parts` (log address to length) as
     /// live, in place of those counted before.
     pub(crate) fn set_parts(&mut self, parts: BTreeMap<u64, u64>) {
@@ -198,6 +214,12 @@ impl Live {
 
     pub(crate) fn total(&self) -> u64 {
         self.total
+    }
+
+    /// The live bytes counted in region `seq`.
+    #[cfg(all(test, feature = "write"))]
+    pub(crate) fn by_seq_for_test(&self, seq: u64) -> u64 {
+        self.by_seq.get(&seq).copied().unwrap_or(0)
     }
 
     /// The counters of `catalog`, whose records' bounds are `frames` (by
@@ -307,8 +329,12 @@ pub(crate) struct Regions {
     space: Arc<Space>,
     live: Live,
     /// When each region left after a failure and each position held was
-    /// counted, for the cap (§R6.3).
+    /// counted, for the cap (§R6.3): those of the caller's commits and of
+    /// everything else but a cleaning.
     counted: VecDeque<Option<Instant>>,
+    /// The same for the failures met while a cleaning pass runs (§R7.4):
+    /// counted apart, and never what stops the writer.
+    clean_counted: VecDeque<Option<Instant>>,
     /// The writer stopped at the cap, with the last error (§R6.3).
     stopped: Option<String>,
     /// A write failed with `ENOSPC`: punch nothing more, and prefer
@@ -357,6 +383,8 @@ pub(crate) struct Regions {
     index_check_cost: u64,
     regions_abandoned: u64,
     punch_failed: u64,
+    /// The cleaner's state (§R7.4).
+    clean: cleaner::CleanState,
     #[cfg(any(test, feature = "test-support"))]
     mutation: Mutation,
 }
@@ -589,6 +617,119 @@ pub(crate) enum Mutation {
     CarryTrustsRowCrc,
     /// A `MoveBlobs` whose commit fails leaves its cold region open.
     MoveCommitKeepsCold,
+    /// A left head region is freed only at a writer open, never while the
+    /// writer runs.
+    HeadsWaitForOpen,
+    /// A left head region is freed while an `Index` in the base's log
+    /// names it (§R7.2, the `Index` hold).
+    HeadIgnoresIndexHold,
+    /// A punch queued for a region's earlier use is kept when the region
+    /// is freed or its position reused (§R7.3).
+    QueuedPunchSurvivesReuse,
+    /// `move_blobs` writes its blobs before it checks that its commit fits.
+    MoveWritesBeforeFitCheck,
+    /// A victim whose cleaning is refused may be chosen again in the same
+    /// pass (§R7.4).
+    RefusedChosenAgain,
+    /// A victim whose cleaning is refused is chosen again by every later
+    /// pass, though nothing in it has changed.
+    RefusedRetriedEveryPass,
+    /// The loop's test counts a region that waits whole (§R7.4).
+    TestCountsWaitingWhole,
+    /// A region this handle has cleaned does not wait (§R7.4).
+    CleanedDoesNotWait,
+    /// A pass does not end when a write or sync of a cleaning fails.
+    PassGoesOnAfterFailure,
+    /// A region closed during a pass may be a candidate in it.
+    CandidateClosedInPass,
+    /// A cleaning's failures count toward the cap with the caller's, and
+    /// can stop the writer.
+    CleanFailuresShareCap,
+    /// A pass starts whatever cleaning's failures in the last hour.
+    CleanPastCapRuns,
+    /// After a pass that ended on a failure on a full volume, the next
+    /// commit starts a pass again.
+    CleanOnFullVolume,
+    /// A candidate's live bytes are compared with what is written in it
+    /// only, not with its room (§R7.4).
+    CandidateIgnoresRoom,
+    /// A read of a cleaning that fails ends the pass, as a failed write
+    /// does.
+    UnreadEndsPass,
+    /// A carry reads its rows before it checks that they fit a commit.
+    CarryReadsBeforeFitCheck,
+    /// A pass cleans while the next `Index` does not fit an empty region.
+    CleanWhileIndexTooLarge,
+    /// Step 4 makes one commit for each caller name and document.
+    CarryOneCommitEach,
+    /// A cleaning's carries are grouped into commits of any size.
+    NoCarryLimit,
+    /// A cleaning makes its next call though an earlier call's write after
+    /// its synced commit (the sync marker) failed and left a change owed.
+    FailedMarkerGoesOn,
+    /// A cleaning's group of carries is limited by 4 MiB and half a region
+    /// only, not by the room beside the newest `Index`.
+    GroupIgnoresIndexRoom,
+    /// A group of carries that is refused ends its step, and its
+    /// operations are not tried one by one.
+    RefusedGroupSkipsRest,
+    /// A cleaning checks that a stream's or name's carry fits only as it
+    /// reaches it, after the rows of those before it are read.
+    FitCheckedWhileReading,
+    /// A victim whose cleaning was refused is chosen again once its live
+    /// count changes, under the same head region.
+    RefusedRetriedOnCount,
+    /// A victim whose cleaning was refused is not chosen again until its
+    /// live count has changed as well as the head region.
+    RefusedHeldUntilCountChanges,
+    /// A step of a cleaning reads every operation of it before its first
+    /// commit.
+    GroupsBuiltFirst,
+    /// A pass that ends on a failed growth that is not `ENOSPC` does not
+    /// pause cleaning.
+    GrowthFailureNoPause,
+    /// After a pass that ended on a failure on a full volume, no pass runs
+    /// again, whatever the head region.
+    CleanPausedForGood,
+    /// A victim whose read failed is never chosen again.
+    UnreadForGood,
+    /// A change a cleaning's call could not start, with nothing written,
+    /// is left owed.
+    StopLeavesChangeOwed,
+    /// The frees at the end of a pass count their failures as the
+    /// caller's.
+    FinalFreesAreCallers,
+    /// A dense copy's writer cleans.
+    CopiesClean,
+    /// A cleaning reads the records of each caller name's runs for that
+    /// name alone, once to check it fits and once to carry it.
+    CallerRowsReadPerName,
+    /// A failed growth of the file for a region change does not count as
+    /// the pass's failed growth.
+    ChangeGrowthNotCounted,
+    /// A failed growth of the file for a cold region does not count as the
+    /// pass's failed growth.
+    ColdGrowthNotCounted,
+    /// A failed growth counts for every later pass, not only its own.
+    GrowthFailedNeverReset,
+    /// The check before a victim's first row is read leaves out its caller
+    /// names.
+    FitCheckSkipsNames,
+    /// The check before a victim's first row is read leaves out its
+    /// streams.
+    FitCheckSkipsStreams,
+    /// Step 3 splits a victim's blobs over calls by their entries only, not
+    /// by 4 MiB or half a region of blobs.
+    MoveChunkIgnoresBytes,
+    /// Step 3 makes its next `MoveBlobs` though a change is owed.
+    MoveIgnoresOwed,
+    /// Step 5 writes parts though a change is owed.
+    PartsIgnoreOwed,
+    /// The single retries of a refused group go on though a change is owed.
+    RetriesIgnoreOwed,
+    /// A group of carries leaves no room beside the newest `Index` and a
+    /// marker for framing and meta.
+    NoCarrySlack,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -637,6 +778,49 @@ impl Mutation {
             Mutation::MoveKeepsUnreadCopies,
             Mutation::CarryTrustsRowCrc,
             Mutation::MoveCommitKeepsCold,
+            Mutation::HeadsWaitForOpen,
+            Mutation::HeadIgnoresIndexHold,
+            Mutation::QueuedPunchSurvivesReuse,
+            Mutation::MoveWritesBeforeFitCheck,
+            Mutation::RefusedChosenAgain,
+            Mutation::RefusedRetriedEveryPass,
+            Mutation::TestCountsWaitingWhole,
+            Mutation::CleanedDoesNotWait,
+            Mutation::PassGoesOnAfterFailure,
+            Mutation::CandidateClosedInPass,
+            Mutation::CleanFailuresShareCap,
+            Mutation::CleanPastCapRuns,
+            Mutation::CleanOnFullVolume,
+            Mutation::CandidateIgnoresRoom,
+            Mutation::UnreadEndsPass,
+            Mutation::CarryReadsBeforeFitCheck,
+            Mutation::CleanWhileIndexTooLarge,
+            Mutation::CarryOneCommitEach,
+            Mutation::NoCarryLimit,
+            Mutation::FailedMarkerGoesOn,
+            Mutation::GroupIgnoresIndexRoom,
+            Mutation::RefusedGroupSkipsRest,
+            Mutation::FitCheckedWhileReading,
+            Mutation::RefusedRetriedOnCount,
+            Mutation::RefusedHeldUntilCountChanges,
+            Mutation::GroupsBuiltFirst,
+            Mutation::GrowthFailureNoPause,
+            Mutation::CleanPausedForGood,
+            Mutation::UnreadForGood,
+            Mutation::StopLeavesChangeOwed,
+            Mutation::FinalFreesAreCallers,
+            Mutation::CopiesClean,
+            Mutation::CallerRowsReadPerName,
+            Mutation::ChangeGrowthNotCounted,
+            Mutation::ColdGrowthNotCounted,
+            Mutation::GrowthFailedNeverReset,
+            Mutation::FitCheckSkipsNames,
+            Mutation::FitCheckSkipsStreams,
+            Mutation::MoveChunkIgnoresBytes,
+            Mutation::MoveIgnoresOwed,
+            Mutation::PartsIgnoreOwed,
+            Mutation::RetriesIgnoreOwed,
+            Mutation::NoCarrySlack,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -730,6 +914,16 @@ fn index_too_large(len: u64, region_bytes: u64) -> Error {
     ))
 }
 
+/// The refusal of a commit of `len` bytes that does not fit a region of
+/// `region_bytes` less an `Index` of `index` bytes; `which` says which
+/// `Index` was measured (§R6.2).
+fn commit_too_large(len: u64, region_bytes: u64, index: u64, which: &str) -> Error {
+    Error::Message(format!(
+        "a commit of {len} bytes does not fit a region of {region_bytes} bytes less {which} \
+         of {index} bytes (FORMAT-v6-regions §R6.2)"
+    ))
+}
+
 fn corrupt(what: &str, detail: impl Into<String>) -> Error {
     Error::Corrupt {
         what: what.to_string(),
@@ -740,6 +934,19 @@ fn corrupt(what: &str, detail: impl Into<String>) -> Error {
 impl Regions {
     fn start(&self, p: u32) -> u64 {
         region_start(p, self.region_bytes)
+    }
+
+    /// Drop every queued punch that touches position `p` (§R7.3): a punch
+    /// is keyed by its byte range, not by the region's `seq`, so one queued
+    /// for an earlier use of the position would punch the bytes of the
+    /// next. A punch is never needed for correctness, so dropping it costs
+    /// only the blocks it would have freed.
+    fn cancel_punches(&mut self, p: u32) {
+        if self.mutated(Mutation::QueuedPunchSurvivesReuse) {
+            return;
+        }
+        let (lo, hi) = (self.start(p), self.start(p) + self.region_bytes);
+        self.punches.retain(|&(a, b)| b <= lo || a >= hi);
     }
 
     fn head_in_use(&self) -> InUse {
@@ -814,21 +1021,44 @@ impl Regions {
     }
 
     /// Count a region left after a failure or a position held toward the
-    /// cap (§R6.3, "The cap"); whether the writer must stop.
+    /// cap (§R6.3, "The cap"); whether the writer must stop. A failure met
+    /// while a cleaning pass runs goes to a count of its own, which never
+    /// stops the writer (§R7.4): the caller's commits may all be
+    /// succeeding. It counts for whichever runs when it happens, so a
+    /// change that a cleaning's failure left owed and that the caller's
+    /// next commit attempts counts that commit's failures as the caller's.
     fn count_failure(&mut self) -> bool {
-        let now = monotonic_now();
-        self.counted.push_back(now);
-        if let Some(n) = now {
-            while self
-                .counted
-                .front()
-                .is_some_and(|t| t.is_some_and(|t| n.duration_since(t) > CAP_WINDOW))
-            {
-                self.counted.pop_front();
-            }
+        let cleaning = self.clean.running && !self.mutated(Mutation::CleanFailuresShareCap);
+        let q = if cleaning {
+            &mut self.clean_counted
+        } else {
+            &mut self.counted
+        };
+        window(q, monotonic_now());
+        if cleaning {
+            return false;
         }
-        let limit = (self.in_use.len() / 4).max(2);
-        self.counted.len() > limit && !self.mutated(Mutation::NoCap)
+        self.counted.len() > self.cap() && !self.mutated(Mutation::NoCap)
+    }
+
+    /// The cap's limit: max(2, a quarter of the regions in use).
+    fn cap(&self) -> usize {
+        (self.in_use.len() / 4).max(2)
+    }
+
+    /// Whether the failures cleaning passes met in the last hour are past
+    /// the cap's limit: no pass starts then (§R7.4).
+    pub(super) fn clean_failures_past_cap(&mut self) -> bool {
+        let now = monotonic_now();
+        if let Some(n) = now {
+            prune(&mut self.clean_counted, n);
+        }
+        let q = if self.mutated(Mutation::CleanFailuresShareCap) {
+            &self.counted
+        } else {
+            &self.clean_counted
+        };
+        q.len() > self.cap() && !self.mutated(Mutation::CleanPastCapRuns)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -886,6 +1116,49 @@ enum Mutation {
     MoveKeepsUnreadCopies,
     CarryTrustsRowCrc,
     MoveCommitKeepsCold,
+    HeadsWaitForOpen,
+    HeadIgnoresIndexHold,
+    QueuedPunchSurvivesReuse,
+    MoveWritesBeforeFitCheck,
+    RefusedChosenAgain,
+    RefusedRetriedEveryPass,
+    TestCountsWaitingWhole,
+    CleanedDoesNotWait,
+    PassGoesOnAfterFailure,
+    CandidateClosedInPass,
+    CleanFailuresShareCap,
+    CleanPastCapRuns,
+    CleanOnFullVolume,
+    CandidateIgnoresRoom,
+    UnreadEndsPass,
+    CarryReadsBeforeFitCheck,
+    CleanWhileIndexTooLarge,
+    CarryOneCommitEach,
+    NoCarryLimit,
+    FailedMarkerGoesOn,
+    GroupIgnoresIndexRoom,
+    RefusedGroupSkipsRest,
+    FitCheckedWhileReading,
+    RefusedRetriedOnCount,
+    RefusedHeldUntilCountChanges,
+    GroupsBuiltFirst,
+    GrowthFailureNoPause,
+    CleanPausedForGood,
+    UnreadForGood,
+    StopLeavesChangeOwed,
+    FinalFreesAreCallers,
+    CopiesClean,
+    CallerRowsReadPerName,
+    ChangeGrowthNotCounted,
+    ColdGrowthNotCounted,
+    GrowthFailedNeverReset,
+    FitCheckSkipsNames,
+    FitCheckSkipsStreams,
+    MoveChunkIgnoresBytes,
+    MoveIgnoresOwed,
+    PartsIgnoreOwed,
+    RetriesIgnoreOwed,
+    NoCarrySlack,
 }
 
 /// A test's change to a file before a writer open reads its tail again.
@@ -938,6 +1211,25 @@ fn nonce() -> Result<u64> {
     Ok(u64::from_le_bytes(random_bytes::<8>()?))
 }
 
+/// Add a failure at `now` to the cap's count `q`, and drop those older
+/// than the window.
+fn window(q: &mut VecDeque<Option<Instant>>, now: Option<Instant>) {
+    q.push_back(now);
+    if let Some(n) = now {
+        prune(q, n);
+    }
+}
+
+/// Drop from the cap's count `q` the failures older than the window.
+fn prune(q: &mut VecDeque<Option<Instant>>, now: Instant) {
+    while q
+        .front()
+        .is_some_and(|t| t.is_some_and(|t| now.duration_since(t) > CAP_WINDOW))
+    {
+        q.pop_front();
+    }
+}
+
 fn is_enospc(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::StorageFull
 }
@@ -953,6 +1245,11 @@ pub(crate) struct RegionStats {
     pub(crate) regions_abandoned: u64,
     pub(crate) punch_failed: u64,
     pub(crate) held_positions: u64,
+    pub(crate) cleanings: u64,
+    pub(crate) bytes_cleaned: u64,
+    pub(crate) regions_waiting: u64,
+    pub(crate) regions_uncleanable: u64,
+    pub(crate) regions_with_stream_records: u64,
 }
 
 impl LogWriter {
@@ -994,8 +1291,8 @@ impl LogWriter {
     }
 
     /// Free the regions at `positions` as §R7.3 does (a tombstone, a full
-    /// sync, a punch); the writer itself frees regions only at open and
-    /// after a change. The catalog must name nothing in them.
+    /// sync, a punch), without the full sync the writer's own frees make
+    /// first. The catalog must name nothing in them.
     #[cfg(test)]
     pub(crate) fn free_for_test(&mut self, positions: &[u32]) {
         assert!(!positions.contains(&self.rg().head));
@@ -1178,6 +1475,12 @@ impl LogWriter {
         let v = region::Vector::read(&self.media, r.region_bytes, &r.file_uuid)
             .map_err(|e| format!("the header vector does not read: {e}"))?
             .map_err(|e| format!("the header vector is not supported: {e:?}"))?;
+        // §R7.4 and §R7.5: every cleaning pass ended on its own, not at the
+        // cap on its victims, and the bound held at its end unless it
+        // stopped on a failure.
+        if let Some(e) = &r.clean.violation {
+            return Err(e.clone());
+        }
         let named = self.live_seqs();
         let mut out = Vec::new();
         for e in section.regions.iter().filter(|e| e.role == Role::Head) {
@@ -1210,6 +1513,7 @@ impl LogWriter {
     pub(crate) fn region_stats(&self) -> Option<RegionStats> {
         let r = self.regions.as_deref()?;
         let len = self.media.len_now().unwrap_or(0);
+        let (waiting, uncleanable, stream_records) = r.outside_bound(&self.catalog);
         let in_use_bytes = r
             .in_use
             .iter()
@@ -1230,6 +1534,11 @@ impl LogWriter {
             regions_abandoned: r.regions_abandoned,
             punch_failed: r.punch_failed,
             held_positions: r.held.len() as u64,
+            cleanings: r.clean.cleanings,
+            bytes_cleaned: r.clean.bytes_cleaned,
+            regions_waiting: waiting,
+            regions_uncleanable: uncleanable,
+            regions_with_stream_records: stream_records,
         })
     }
 
@@ -1371,6 +1680,7 @@ impl LogWriter {
             space: Arc::new(Space::from_regions(region_bytes, file_uuid, [])),
             live: Live::default(),
             counted: VecDeque::new(),
+            clean_counted: VecDeque::new(),
             stopped: None,
             enospc: false,
             punches: Vec::new(),
@@ -1386,6 +1696,7 @@ impl LogWriter {
             index_check_cost: 0,
             regions_abandoned: 0,
             punch_failed: 0,
+            clean: cleaner::CleanState::new(),
             #[cfg(any(test, feature = "test-support"))]
             mutation: Mutation::from_env(),
         };
@@ -1556,45 +1867,7 @@ impl LogWriter {
         )
         .ok_or_else(|| Error::Message("commit too large".into()))?;
         let len = layout.record_len;
-        // `index` is the length of the `Index` measured, and `which` says
-        // which one it is.
-        let too_large = |w: &LogWriter, index: u64, which: &str| {
-            Error::Message(format!(
-                "a commit of {len} bytes does not fit a region of {} bytes less {which} \
-                 of {index} bytes (FORMAT-v6-regions §R6.2)",
-                w.rg().region_bytes,
-            ))
-        };
-        let room_empty = |index_len: u64| {
-            (self.rg().region_bytes - HEADER_BLOCK)
-                .checked_sub(index_len)
-                .is_some_and(|room| len + MARKER_LEN <= room)
-        };
-        // `last_index_len` is the length of the newest `Index` the writer
-        // wrote or a writer open read. The next change's `Index` can be
-        // shorter, with entries moved into parts (§R3.1), so a commit that
-        // does not fit beside the newest one is measured against the next
-        // change's as planned. When the head region holds only the `Index`
-        // a change opened it with, the plan measures that `Index` again,
-        // and this is the same test as `fits` below, so a retry there is
-        // refused here with no further change.
-        if !room_empty(self.rg().last_index_len) {
-            let next = if self.rg().mutated(Mutation::RoomFromNewestIndex) {
-                self.rg().last_index_len
-            } else {
-                self.rg()
-                    .plan(&self.catalog)
-                    .len
-                    .saturating_add(INDEX_SLACK)
-            };
-            if !room_empty(next) {
-                return Err(too_large(
-                    self,
-                    next,
-                    "the next Index, as planned with its parts,",
-                ));
-            }
-        }
+        self.check_commit_room(len)?;
         // Checked before anything is written, so a refused operation writes
         // nothing; the offsets are taken again after any change.
         let checked =
@@ -1613,7 +1886,12 @@ impl LogWriter {
             // larger than the one the check above measured.
             if !fits(self) {
                 let index = self.rg().last_index_len;
-                return Err(too_large(self, index, "the region change's Index"));
+                return Err(commit_too_large(
+                    len,
+                    self.rg().region_bytes,
+                    index,
+                    "the region change's Index",
+                ));
             }
         }
         let how = if self
@@ -1660,7 +1938,50 @@ impl LogWriter {
         if self.sync_markers && self.marker_due {
             let _ = self.region_write_marker();
         }
+        // §R7.4: victims are cleaned after a commit's sync. The commit is
+        // durable whatever the pass meets, so nothing of it fails the
+        // commit.
+        self.clean_pass();
         self.stats_if_due();
+        Ok(())
+    }
+
+    /// Whether a commit record of `len` bytes can be written (§R6.2): it
+    /// must fit an empty region beside the newest `Index`, or beside the
+    /// next change's `Index` as planned with its parts. Writes nothing.
+    pub(super) fn check_commit_room(&self, len: u64) -> Result<()> {
+        let room_empty = |index_len: u64| {
+            (self.rg().region_bytes - HEADER_BLOCK)
+                .checked_sub(index_len)
+                .is_some_and(|room| len + MARKER_LEN <= room)
+        };
+        // `last_index_len` is the length of the newest `Index` the writer
+        // wrote or a writer open read. The next change's `Index` can be
+        // shorter, with entries moved into parts (§R3.1), so a commit that
+        // does not fit beside the newest one is measured against the next
+        // change's as planned. When the head region holds only the `Index`
+        // a change opened it with, the plan measures that `Index` again,
+        // and this is the same test as the one after a change in
+        // `region_commit`, so a retry there is refused here with no
+        // further change.
+        if !room_empty(self.rg().last_index_len) {
+            let next = if self.rg().mutated(Mutation::RoomFromNewestIndex) {
+                self.rg().last_index_len
+            } else {
+                self.rg()
+                    .plan(&self.catalog)
+                    .len
+                    .saturating_add(INDEX_SLACK)
+            };
+            if !room_empty(next) {
+                return Err(commit_too_large(
+                    len,
+                    self.rg().region_bytes,
+                    next,
+                    "the next Index, as planned with its parts,",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1971,6 +2292,9 @@ impl LogWriter {
         if len < start + region_bytes {
             if let Err(e) = self.media.grow_to(&self.faults, start + region_bytes) {
                 undo(self, false);
+                if !self.rg().mutated(Mutation::ChangeGrowthNotCounted) {
+                    self.rg_mut().clean.growth_failed = true;
+                }
                 if is_enospc(&e) {
                     self.rg_mut().enospc = true;
                 }
@@ -1987,6 +2311,7 @@ impl LogWriter {
         }
         self.rg_mut().high_head_seq = h.seq;
         self.rg_mut().free.remove(&p);
+        self.rg_mut().cancel_punches(p);
         let written = self
             .media
             .write_at(&self.faults, &h.encode_block(), start)
@@ -2172,6 +2497,12 @@ impl LogWriter {
             }
             r.held.remove(&p);
             r.free.insert(p, false);
+            // A punch queued for the region's use (its tail, after the
+            // writer left it) goes: the free's own punch covers it when
+            // the tombstone's sync returns, and when it does not, the
+            // region is not punched at all, and the position may be
+            // reused before the next full sync would run it.
+            r.cancel_punches(p);
             let start = r.start(p);
             match self.media.write_at(&self.faults, &t.encode_block(), start) {
                 Ok(()) => written.push(p),
@@ -2570,6 +2901,7 @@ impl LogWriter {
             space: Arc::clone(&o_regions.space),
             live: Live::default(),
             counted: VecDeque::new(),
+            clean_counted: VecDeque::new(),
             stopped: None,
             enospc: false,
             punches: Vec::new(),
@@ -2585,6 +2917,7 @@ impl LogWriter {
             index_check_cost: 0,
             regions_abandoned: 0,
             punch_failed: 0,
+            clean: cleaner::CleanState::new(),
             #[cfg(any(test, feature = "test-support"))]
             mutation: Mutation::from_env(),
         };

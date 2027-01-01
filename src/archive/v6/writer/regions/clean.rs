@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 
 use super::{io, trace, Cold, LogWriter, Mutation, Regions, HEADER_BLOCK};
+use crate::archive::v6::catalog::CallerRun;
 use crate::archive::v6::codec::{len32, Blob, Put, Ref};
 use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::ops::{decode_commit_in, MoveBlob, Op, MOVE_DATA, MOVE_INDEX};
@@ -32,12 +33,44 @@ use crate::error::{Error, Result};
 const BLOBS_RECORD_MAX: u64 = 4 << 20;
 
 /// A blob to move, read and checked: which segment blob, and its bytes.
-struct ToMove {
+pub(super) struct ToMove {
     source_id: u32,
     stream_id: u32,
     seq: u64,
     which: u8,
     bytes: Vec<u8>,
+}
+
+/// The bytes a `CarryCallerRows` of the rows at `refs` adds to its commit,
+/// about: 24 bytes of meta a row, its `ts` and its `blob`, and the row.
+pub(super) fn caller_need(refs: &[(i64, Ref)]) -> u64 {
+    refs.iter().map(|(_, at)| row_need(at)).sum()
+}
+
+/// What one caller row at `at` adds to a `CarryCallerRows`, about.
+pub(super) fn row_need(at: &Ref) -> u64 {
+    u64::from(at.len) + 24
+}
+
+/// A second copy of `e`, for each name whose rows lie in a record that
+/// could not be read or decoded: the same kind and message.
+fn same_error(e: &Error) -> Error {
+    match e {
+        Error::Io {
+            what,
+            doing,
+            source,
+        } => Error::Io {
+            what: what.clone(),
+            doing: doing.clone(),
+            source: std::io::Error::new(source.kind(), source.to_string()),
+        },
+        Error::Corrupt { what, detail } => Error::Corrupt {
+            what: what.clone(),
+            detail: detail.clone(),
+        },
+        e => Error::Message(e.to_string()),
+    }
 }
 
 /// The meta and body of a `Blobs` record holding `blobs` (§R2.6).
@@ -92,6 +125,15 @@ impl LogWriter {
             return Err(e);
         }
         let items = self.read_blobs(blobs)?;
+        self.move_read_blobs(blobs, items)
+    }
+
+    /// [`Self::move_blobs`] of `blobs`, read and checked as `items`.
+    pub(super) fn move_read_blobs(
+        &mut self,
+        blobs: &[(u32, u32, u64, u8)],
+        items: Vec<ToMove>,
+    ) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -107,6 +149,14 @@ impl LogWriter {
                 i.which,
                 i.bytes.len()
             )));
+        }
+        // The commit is checked before any blob is written (§R7.8): one
+        // refused after its blobs are written would leave them, and each
+        // retry more, as dead copies in cold regions. A `to` has a fixed
+        // width, so the commit naming each blob's present place has the
+        // length of the one naming its copy.
+        if !self.rg().mutated(Mutation::MoveWritesBeforeFitCheck) {
+            self.check_move_fits(blobs)?;
         }
         // Records in order, each as many blobs as fit the limit.
         let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
@@ -160,8 +210,35 @@ impl LogWriter {
         committed
     }
 
+    /// Refuse a `MoveBlobs` of `blobs` whose commit would not fit an empty
+    /// region (§R6.2), measured with each blob's present place for its
+    /// `to`, which has the same encoded length.
+    fn check_move_fits(&self, blobs: &[(u32, u32, u64, u8)]) -> Result<()> {
+        let mut moves = Vec::with_capacity(blobs.len());
+        for &(source_id, stream_id, seq, which) in blobs {
+            let seg = &self.catalog.sources[&source_id].streams[&stream_id].segments[&seq];
+            let to = if which == MOVE_DATA {
+                seg.data
+            } else {
+                seg.index.expect("checked by read_blobs")
+            };
+            moves.push(MoveBlob {
+                source_id,
+                stream_id,
+                seq,
+                which,
+                to,
+            });
+        }
+        let op = [Op::<Vec<u8>>::MoveBlobs { moves }];
+        let (meta, body) = crate::archive::v6::ops::encode_commit_in(&op, Some(&self.rg().space));
+        let len =
+            Layout::of(len32(meta.len()), body.len() as u64).map_or(u64::MAX, |l| l.record_len);
+        self.check_commit_room(len)
+    }
+
     /// The blobs `blobs` names, read through the writer's file and checked.
-    fn read_blobs(&self, blobs: &[(u32, u32, u64, u8)]) -> Result<Vec<ToMove>> {
+    pub(super) fn read_blobs(&self, blobs: &[(u32, u32, u64, u8)]) -> Result<Vec<ToMove>> {
         let r = self.rg();
         let m = Mapped {
             inner: &self.media,
@@ -296,15 +373,66 @@ impl LogWriter {
         if self.regions.is_none() {
             return Err(Self::not_regions("CarryCallerRows"));
         }
-        let runs = self
-            .catalog
-            .sources
-            .get(&source_id)
-            .ok_or_else(|| Error::Message(format!("source {source_id} does not exist")))?
-            .caller
-            .get(name)
-            .map(|n| n.runs.clone())
-            .unwrap_or_default();
+        let op = self.caller_rows_op(source_id, name, through_ts)?;
+        self.region_commit(&[op])
+    }
+
+    /// The bytes a `CarryCallerRows` of `name` through `through_ts` adds to
+    /// its commit, about (24 bytes of meta a row: its `ts` and its `blob`),
+    /// found from the framing and meta of the name's runs, with no row
+    /// read.
+    pub(super) fn caller_rows_need(
+        &self,
+        source_id: u32,
+        name: &str,
+        through_ts: i64,
+    ) -> Result<u64> {
+        Ok(caller_need(&self.caller_refs(source_id, name, through_ts)?))
+    }
+
+    /// The place of each live caller row of `name` at or below
+    /// `through_ts` that a read returns, from the framing and meta of the
+    /// name's runs.
+    fn caller_refs(&self, source_id: u32, name: &str, through_ts: i64) -> Result<Vec<(i64, Ref)>> {
+        let mut refs = Vec::new();
+        let names = [(source_id, name.to_string(), through_ts)];
+        match self.walk_caller_rows(&names, |_, ts, at| refs.push((ts, at))) {
+            Ok(mut errors) => errors.pop().flatten().map_or(Ok(refs), Err),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Walk once, in file order, the records that hold the runs of
+    /// `names`, each a source, a name and a `through_ts`, and pass each
+    /// live caller row of name `i` at or below its `through_ts` that a read
+    /// returns to `each(i, ts, place)`, reading only the framing and meta
+    /// of each record (§R7.4 step 4).
+    ///
+    /// A name whose runs lie in a record that cannot be read or decoded
+    /// gets that error in the list returned, at its index, and `each` may
+    /// have seen some of its rows; the others are whole. It holds the runs
+    /// of `names`, copied from the catalog, and one record's meta and
+    /// decoded operations at a time: a record is read once however many of
+    /// the names it holds rows of, where reading the runs of each name
+    /// alone reads a record holding many names' rows once for each of them.
+    pub(super) fn walk_caller_rows(
+        &self,
+        names: &[(u32, String, i64)],
+        mut each: impl FnMut(usize, i64, Ref),
+    ) -> Result<Vec<Option<Error>>> {
+        let mut by_record: BTreeMap<u64, Vec<(usize, CallerRun)>> = BTreeMap::new();
+        for (i, (source_id, name, through_ts)) in names.iter().enumerate() {
+            let source = self
+                .catalog
+                .sources
+                .get(source_id)
+                .ok_or_else(|| Error::Message(format!("source {source_id} does not exist")))?;
+            for run in source.caller.get(name).map_or(&[][..], |n| &n.runs) {
+                if run.first_ts <= *through_ts {
+                    by_record.entry(run.record).or_default().push((i, *run));
+                }
+            }
+        }
         let what = self.path.display().to_string();
         let r = self.rg();
         let m = Mapped {
@@ -312,61 +440,119 @@ impl LogWriter {
             space: &r.space,
             check_headers: false,
         };
-        let mut rows = Vec::new();
-        for run in runs.iter().filter(|r| r.first_ts <= through_ts) {
-            let end = addr(seq_of(run.record), r.region_bytes);
-            let f = read_framed(&m, run.record, end)
-                .map_err(io(&self.path, "read caller rows from"))?
-                .ok_or_else(|| {
-                    super::corrupt(
-                        &what,
-                        format!("the caller rows at {:#x} do not check", run.record),
-                    )
-                })?;
-            let c = decode_commit_in(&f.meta, f.head.body_len, Some(&r.space)).map_err(|e| {
-                super::corrupt(
-                    &what,
-                    format!("the caller rows at {:#x}: {e:?}", run.record),
-                )
-            })?;
-            let (Some(Op::CallerRows { rows: held, .. })
-            | Some(Op::CarryCallerRows { rows: held, .. })) = c.ops.get(run.op_index as usize)
-            else {
-                return Err(super::corrupt(
-                    &what,
-                    format!("the record at {:#x} holds no caller rows there", run.record),
-                ));
-            };
-            for (ts, b) in held {
-                if *ts > through_ts || !run.reads(*ts) {
+        let mut errors: Vec<Option<Error>> = names.iter().map(|_| None).collect();
+        for (record, runs) in by_record {
+            let end = addr(seq_of(record), r.region_bytes);
+            let decoded = read_framed(&m, record, end)
+                .map_err(io(&self.path, "read caller rows from"))
+                .and_then(|f| {
+                    f.ok_or_else(|| {
+                        super::corrupt(
+                            &what,
+                            format!("the caller rows at {record:#x} do not check"),
+                        )
+                    })
+                })
+                .and_then(|f| {
+                    let c = decode_commit_in(&f.meta, f.head.body_len, Some(&r.space)).map_err(
+                        |e| super::corrupt(&what, format!("the caller rows at {record:#x}: {e:?}")),
+                    )?;
+                    Ok((f.body_start(), c))
+                });
+            let (body_start, c) = match decoded {
+                Ok(d) => d,
+                Err(e) => {
+                    for (i, _) in runs {
+                        errors[i].get_or_insert_with(|| same_error(&e));
+                    }
                     continue;
                 }
-                let at = b.at(f.body_start());
-                let bytes = m
-                    .read_vec_at(at.offset, at.len as usize)
-                    .map_err(io(&self.path, "read caller rows from"))?;
-                // Restated under a fresh CRC, a damaged row would read as
-                // sound from then on, and `verify` could not see it.
-                if crc32c::crc32c(&bytes) != at.crc
-                    && !self.rg().mutated(Mutation::CarryTrustsRowCrc)
-                {
-                    return Err(super::corrupt(
-                        &what,
-                        format!(
-                            "a caller row at offset {:#x} does not match its CRC",
-                            at.offset
-                        ),
-                    ));
+            };
+            for (i, run) in runs {
+                let (Some(Op::CallerRows { rows: held, .. })
+                | Some(Op::CarryCallerRows { rows: held, .. })) = c.ops.get(run.op_index as usize)
+                else {
+                    errors[i].get_or_insert_with(|| {
+                        super::corrupt(
+                            &what,
+                            format!("the record at {record:#x} holds no caller rows there"),
+                        )
+                    });
+                    continue;
+                };
+                let through_ts = names[i].2;
+                for (ts, b) in held {
+                    if *ts <= through_ts && run.reads(*ts) {
+                        each(i, *ts, b.at(body_start));
+                    }
                 }
-                rows.push((*ts, bytes));
             }
         }
-        self.region_commit(&[Op::CarryCallerRows {
+        Ok(errors)
+    }
+
+    /// The `CarryCallerRows` of [`Self::carry_caller_rows`], its rows read
+    /// and checked. Refused before a row is read when the rows alone do not
+    /// fit a commit.
+    pub(super) fn caller_rows_op(
+        &self,
+        source_id: u32,
+        name: &str,
+        through_ts: i64,
+    ) -> Result<Op<Vec<u8>>> {
+        let refs = self.caller_refs(source_id, name, through_ts)?;
+        self.caller_rows_op_at(source_id, name, through_ts, refs)
+    }
+
+    /// The `CarryCallerRows` of the rows at `refs`, which
+    /// [`Self::walk_caller_rows`] found for `name` through `through_ts`:
+    /// each read and checked against its CRC. Refused before a row is read
+    /// when the rows alone do not fit a commit.
+    pub(super) fn caller_rows_op_at(
+        &self,
+        source_id: u32,
+        name: &str,
+        through_ts: i64,
+        refs: Vec<(i64, Ref)>,
+    ) -> Result<Op<Vec<u8>>> {
+        let what = self.path.display().to_string();
+        let r = self.rg();
+        let m = Mapped {
+            inner: &self.media,
+            space: &r.space,
+            check_headers: false,
+        };
+        let need = caller_need(&refs);
+        if !self.rg().mutated(Mutation::CarryReadsBeforeFitCheck) {
+            self.check_commit_room(need)?;
+        }
+        let mut rows = Vec::with_capacity(refs.len());
+        for (ts, at) in refs {
+            let bytes = m
+                .read_vec_at(at.offset, at.len as usize)
+                .map_err(io(&self.path, "read caller rows from"))?;
+            // Restated under a fresh CRC, a damaged row would read as
+            // sound from then on, and `verify` could not see it.
+            if crc32c::crc32c(&bytes) != at.crc && !self.rg().mutated(Mutation::CarryTrustsRowCrc) {
+                return Err(super::corrupt(
+                    &what,
+                    format!(
+                        "a caller row at offset {:#x} does not match its CRC",
+                        at.offset
+                    ),
+                ));
+            }
+            rows.push((ts, bytes));
+        }
+        if self.rg().mutated(Mutation::CarryReadsBeforeFitCheck) {
+            self.check_commit_room(need)?;
+        }
+        Ok(Op::CarryCallerRows {
             source_id,
             name: name.to_string(),
             through_ts,
             rows,
-        }])
+        })
     }
 
     /// Restate the body of document revision `uuid` with a `CarryDocument`
@@ -376,6 +562,13 @@ impl LogWriter {
         if self.regions.is_none() {
             return Err(Self::not_regions("CarryDocument"));
         }
+        let op = self.document_op(uuid)?;
+        self.region_commit(&[op])
+    }
+
+    /// The `CarryDocument` of [`Self::carry_document`], its body read and
+    /// checked.
+    pub(super) fn document_op(&self, uuid: &str) -> Result<Op<Vec<u8>>> {
         let body = self
             .catalog
             .documents
@@ -401,9 +594,9 @@ impl LogWriter {
                 format!("the body of document revision {uuid} does not match its CRC"),
             ));
         }
-        self.region_commit(&[Op::CarryDocument {
+        Ok(Op::CarryDocument {
             uuid: uuid.to_string(),
             body: bytes,
-        }])
+        })
     }
 }

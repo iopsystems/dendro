@@ -3164,6 +3164,8 @@ pub(super) mod copy_tests;
 mod cut_open_tests;
 #[cfg(all(test, feature = "write"))]
 mod region_clean_tests;
+#[cfg(all(test, feature = "write"))]
+mod region_cleaner_tests;
 #[cfg(test)]
 mod region_overwrite_tests;
 #[cfg(test)]

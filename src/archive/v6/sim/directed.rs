@@ -966,6 +966,8 @@ fn a_synced_read_cut_at_an_unsynced_commit_survives_a_punch_during_its_open() {
 /// an `Index` that gives the region no `end`.
 #[test]
 fn a_writer_open_whose_read_of_the_newest_index_fails_returns_the_error() {
+    // Positions this test names would move under a cleaning.
+    let _c = crate::archive::v6::writer::regions::no_cleaning();
     use crate::archive::Layout;
     let layout = Layout::Regions {
         region_bytes: 4 << 20,
@@ -1234,6 +1236,8 @@ fn grow_into_it_and_lose_the_header(fs: &Arc<SimFs>, path: &std::path::Path, hel
 #[cfg(feature = "write")]
 #[test]
 fn one_seq_in_use_at_two_positions() {
+    // Positions this test names would move under a cleaning.
+    let _c = crate::archive::v6::writer::regions::no_cleaning();
     let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
     let path = fs.path("a.dendro");
     let held = a_header_at_a_position_held_in_part(&fs, &path);
@@ -1247,6 +1251,8 @@ fn one_seq_in_use_at_two_positions() {
 #[cfg(feature = "write")]
 #[test]
 fn one_seq_in_use_at_two_positions_in_xfs_mode() {
+    // Positions this test names would move under a cleaning.
+    let _c = crate::archive::v6::writer::regions::no_cleaning();
     let fs = SimFs::new(CrashMode::Xfs, FullVolume::Linux);
     let path = fs.path("a.dendro");
     let held = a_header_at_a_position_held_in_part(&fs, &path);
@@ -1350,6 +1356,8 @@ fn the_opens_own_change_into_a_position_held_in_part_keeps_what_a_reader_saw() {
 #[cfg(feature = "write")]
 #[test]
 fn a_header_held_in_part_survives_an_open_that_makes_no_change() {
+    // Positions this test names would move under a cleaning.
+    let _c = crate::archive::v6::writer::regions::no_cleaning();
     for keep in [0usize, 1] {
         let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
         let path = fs.path("a.dendro");
@@ -1373,6 +1381,8 @@ fn a_header_held_in_part_survives_an_open_that_makes_no_change() {
 #[cfg(feature = "write")]
 #[test]
 fn a_header_held_in_part_survives_a_failed_sync_of_its_zeros() {
+    // Positions this test names would move under a cleaning.
+    let _c = crate::archive::v6::writer::regions::no_cleaning();
     let fs = SimFs::new(CrashMode::Adversarial, FullVolume::Linux);
     let path = fs.path("a.dendro");
     let held = a_header_at_a_position_held_in_part(&fs, &path);

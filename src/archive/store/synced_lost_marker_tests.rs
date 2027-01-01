@@ -62,6 +62,10 @@ fn only_lost_markers(r: &Archive) {
     );
 }
 
+fn cleanings(db: &ArchiveMut) -> u64 {
+    db.space_stats().unwrap().regions.unwrap().cleanings
+}
+
 fn synced_has(r: &Archive, id: i64, q: u64) -> bool {
     r.read_synced(|db| Ok(db.read_segment_bytes(id, "s", q)?.is_some()))
         .unwrap()
@@ -134,6 +138,9 @@ fn a_publisher_opens_on_an_unmarked_commit_after_a_lost_marker() {
 /// cut.
 #[test]
 fn a_synced_read_across_a_region_change_after_a_lost_marker() {
+    // A cleaning at the region change would commit after segment 3, and
+    // the lost marker would then not be the last commit's.
+    let _c = crate::archive::v6::writer::regions::no_cleaning();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.dendro");
     let (mut db, id) = create(&path);
@@ -143,6 +150,7 @@ fn a_synced_read_across_a_region_change_after_a_lost_marker() {
     let before = db.with_log_writer(|w| w.head_region());
     db.with_log_writer(|w| w.force_region_change());
     let last = seg(&mut db, id, 3);
+    assert_eq!(cleanings(&db), 0);
     assert_ne!(db.with_log_writer(|w| w.head_region()), before);
     let mut bytes = std::fs::read(&path).unwrap();
     lose_markers(&mut bytes, &[first, last]);
@@ -161,6 +169,9 @@ fn a_synced_read_across_a_region_change_after_a_lost_marker() {
 /// `prev_end` after the lost marker, exactly.
 #[test]
 fn a_synced_read_to_a_prev_end_after_a_lost_marker() {
+    // A cleaning at the region change would commit after segment 3, and
+    // the lost marker would then not be the last commit's.
+    let _c = crate::archive::v6::writer::regions::no_cleaning();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.dendro");
     let (mut db, id) = create(&path);
@@ -169,6 +180,7 @@ fn a_synced_read_to_a_prev_end_after_a_lost_marker() {
     seg(&mut db, id, 2);
     db.with_log_writer(|w| w.force_region_change());
     let last = seg(&mut db, id, 3);
+    assert_eq!(cleanings(&db), 0);
     let (position, _) = db.with_log_writer(|w| w.head_region());
     let mut bytes = std::fs::read(&path).unwrap();
     lose_markers(&mut bytes, &[first]);

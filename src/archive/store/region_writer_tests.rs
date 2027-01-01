@@ -447,6 +447,8 @@ fn empty_regions(path: &Path, n: u32) -> (ArchiveMut, Faults, i64) {
     let faults = Faults::none();
     let mut db = ArchiveMut::create_with_layout_faults(path, layout(), faults.clone()).unwrap();
     let id = db.insert_source(&meta("a")).unwrap();
+    // Kept for the tests' own frees, as a writer open would find them.
+    with_writer(&db, |w| w.set_free_heads_for_test(false));
     for _ in 1..n {
         with_writer(&db, |w| w.force_region_change());
         db.settle_for_test().unwrap();
@@ -620,6 +622,9 @@ fn an_index_that_does_not_fit_an_empty_region_consumes_no_region() {
     let _n = no_parts();
     let (_d, path) = tmp("a.dendro");
     let mut db = ArchiveMut::create_with_layout(&path, layout()).unwrap();
+    // Every left region is kept, so that each change adds an entry to the
+    // `Regions` section.
+    with_writer(&db, |w| w.set_free_heads_for_test(false));
     let id = db.insert_source(&meta("a")).unwrap();
     let mut size = 900usize << 10;
     let mut n = 0;
@@ -742,6 +747,9 @@ fn close_with_a_change_owed_writes_nothing_in_the_left_region() {
     let (_d, path) = tmp("a.dendro");
     let faults = Faults::none();
     let mut db = ArchiveMut::create_with_layout_faults(&path, layout(), faults.clone()).unwrap();
+    // The left region holds nothing live; kept, so that its bytes can be
+    // compared after the close.
+    with_writer(&db, |w| w.set_free_heads_for_test(false));
     let (p0, _) = with_writer(&db, |w| w.head_region());
     let failed_at = with_writer(&db, |w| w.end_file_for_test());
     // The first commit's write, then its sync.

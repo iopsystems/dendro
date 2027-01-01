@@ -153,6 +153,8 @@ impl ReadAt for super::sys::Handle {
         super::sys::len(self)
     }
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        #[cfg(test)]
+        test_io::on_read(offset, buf.len() as u64)?;
         match self {
             super::sys::Handle::Os(f) => f.read_exact_at(buf, offset),
             super::sys::Handle::Sim(s) => s.read_exact_at(buf, offset),
@@ -227,5 +229,68 @@ mod tests {
             let err = r.read_exact_at(&mut [], 4).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         }
+    }
+}
+
+/// Test hooks on the file calls of this thread: the bytes read and written
+/// through [`ReadAt`] and `sys::write_at`, file ranges whose reads or writes
+/// fail with `EIO` for as long as they are set, and an offset past which
+/// every write fails with `ENOSPC`, as on a volume whose blocks before it
+/// are allocated and whose others are not.
+///
+/// The hooks see only a file through the `sys` layer (`sys::Handle`, real
+/// or simulated). A writer or reader on in-memory media (`serialize`,
+/// `open_bytes`) bypasses them: nothing it reads or writes is counted, and
+/// no range or offset set here fails it.
+#[cfg(test)]
+pub(crate) mod test_io {
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        pub(crate) static READ: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static WROTE: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static BAD_READS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static BAD_WRITES: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        /// While not 0: the first write of exactly this many bytes passes,
+        /// and every later one fails with `EIO` (a test sets it to a sync
+        /// marker's length to fail every marker after the first).
+        pub(crate) static FAIL_LEN_AFTER_ONE: Cell<u64> = const { Cell::new(0) };
+        static PASSED_ONE: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static NOSPC_FROM: Cell<u64> = const { Cell::new(u64::MAX) };
+    }
+
+    /// Every hook off.
+    #[cfg(feature = "write")]
+    pub(crate) fn clear() {
+        BAD_READS.with(|b| b.borrow_mut().clear());
+        BAD_WRITES.with(|b| b.set((0, 0)));
+        NOSPC_FROM.with(|n| n.set(u64::MAX));
+        FAIL_LEN_AFTER_ONE.with(|n| n.set(0));
+        PASSED_ONE.with(|n| n.set(false));
+    }
+
+    pub(crate) fn on_read(at: u64, len: u64) -> std::io::Result<()> {
+        READ.with(|r| r.set(r.get() + len));
+        if BAD_READS.with(|b| b.borrow().iter().any(|&(lo, hi)| at < hi && at + len > lo)) {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_write(at: u64, len: u64) -> std::io::Result<()> {
+        if at + len > NOSPC_FROM.with(Cell::get) {
+            return Err(std::io::Error::from_raw_os_error(28));
+        }
+        if len != 0
+            && len == FAIL_LEN_AFTER_ONE.with(Cell::get)
+            && PASSED_ONE.with(|p| p.replace(true))
+        {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        let (lo, hi) = BAD_WRITES.with(Cell::get);
+        if at < hi && at + len > lo {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        WROTE.with(|r| r.set(r.get() + len));
+        Ok(())
     }
 }
