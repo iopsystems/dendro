@@ -366,8 +366,9 @@ fn a_victim_refused_after_a_read_is_held_until_the_head_changes() {
 /// §R7.4 step 4: 40 caller names of 2.7 MiB each in a victim. A cleaning
 /// reads one operation, commits its group when full, then reads the next:
 /// before its first commit it has read one name's rows. The first carry's
-/// write fails, so the reads measured are those before it. Before the fix
-/// it read 110,613,240 bytes, every name, first.
+/// write fails, so the reads measured are those before it: 2,782,568
+/// bytes. Before the fix it read 110,613,240 bytes, every name, first
+/// (110,630,480 under the mutation on the current code).
 ///
 /// Red under `GroupsBuiltFirst`.
 #[test]
@@ -402,7 +403,8 @@ fn a_cleaning_reads_one_operation_before_its_first_commit() {
         Some("caller rows"),
         "{failure:?}"
     );
-    assert!(got < 4 << 20, "read {got} bytes before the first carry");
+    // One name's rows are 3 x 900 KiB, 2,764,800 bytes: 2,782,568 read.
+    assert!(got < 3 << 20, "read {got} bytes before the first carry");
     t.rows("y", [1], 10);
     t.live_checks();
 }

@@ -5692,8 +5692,10 @@ before a fix is the review's fixture at the second round's code.
   was written. Steps 2 and 4 now read one operation at a time and commit
   a group before an operation that would take it past the limit, and
   when it reaches the limit; step 3 reads at most 4 MiB or half a region
-  of blobs a `MoveBlobs` (one blob alone when larger). A test asserts
-  under 4 MiB read before the first carry. Mutation `GroupsBuiltFirst`.
+  of blobs a `MoveBlobs` (one blob alone when larger). The same
+  fixture now reads 2,782,568 bytes before the first carry, one name's
+  2,764,800 bytes of rows and their framing; the test asserts under
+  3 MiB. Mutation `GroupsBuiltFirst` (110,630,480 bytes under it).
 - **A failed growth that is not `ENOSPC` never paused cleaning.** With
   growth failing (`EFBIG`, say), each 10-byte commit read 1,228,800
   bytes; a pass that met a failed growth now pauses cleaning as after
