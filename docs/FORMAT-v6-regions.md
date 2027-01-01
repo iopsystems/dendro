@@ -2892,7 +2892,12 @@ it gone. Both are `Evicted`.
   first names them. Copies read regions oldest `seq` first and restart on
   `Evicted`, three runs in all. `snapshot_into` and `serialize` of a
   region file write a region file with its `region_bytes`, and of a linear
-  file a linear file; `copy_sources_into*` write the destination's layout,
+  file a linear file. The writer of `snapshot_into`, `serialize` and a
+  conversion does not clean (§R7.4): a cleaning would move what the copy
+  has written out of the order its head regions fill in, and the copy
+  writes none of its source's dead bytes. `copy_sources_into*` commit
+  through the caller's writer, which cleans after the commit as after any
+  other. `copy_sources_into*` write the destination's layout,
   and a conversion in place the layout its writer is opened with. A copy
   of a region file is whole regions, at least one. Rows and caller rows
   come before the segments. `snapshot_into`, `serialize` and a conversion
