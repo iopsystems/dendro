@@ -5778,3 +5778,30 @@ each call with the write torn after 1 or 100,000 bytes, and with the
 medium failing from each call on. The conversion crash test that was
 there (a crash with nothing written, and one failure, at each call) now
 shares its body.
+
+Main was merged in again (comments, spec sentences and simulation tests
+of the region writer; no code this branch changed). §R3, §R6.2 to §R6.4
+and §R9 were read against each other after the merge, and no sentence on
+copies contradicts another. Each mutation in the table above was applied
+alone to the merged code and turned its tests red with the message the
+table gives.
+
+**Counts at the fourth round's code, after the merge**, rustc 1.101.0:
+`cargo test --all-features --no-fail-fast`, 1171 passed, 17 ignored, in
+63 test targets, main's cleaning and rule tests among them; `cargo test
+--no-default-features --features archive`, 567 passed, 2 ignored. The
+four clippy sets, the docs build and `scripts/check-wasm.sh` are clean.
+`SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
+exits 0: of the 1000 seeds, 368 committed a `MoveBlobs` (492 commits),
+306 a `CarryCallerRows` (369) and 137 a `CarryDocument` (165); 989 wrote
+a part, 71 rewrote one, 839 stopped naming a part all of whose entries
+had died, and 640 freed a cold region, the counts of Step 5a's second
+round, since the writer's calls did not change. The linear sweep over
+the same range fails only on seeds 180 and 697. In a release build,
+`random_work_with_verify_after_every_end` passes seeds 301..401 (90
+seeds committed a `MoveBlobs`, 82 a `CarryCallerRows`, 54 a
+`CarryDocument`), and `random_cleaning_with_readers` passes seeds 1..101
+(5890 moves, 2996 caller carries and 1853 document carries returned;
+244 held views read as evicted; 3 synced reads met the lost-marker
+defect of Step 5a). `scripts/fuzz.sh 60 open_bytes open_path verify
+writer_open` (nightly, as the script defaults) found nothing.
