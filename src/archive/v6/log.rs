@@ -1980,8 +1980,8 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
 /// (FORMAT-v6-regions §R2.4, §R8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogEnd {
-    /// The newest head region, or a cut past its end: at the first span
-    /// that does not check, or at `limit`.
+    /// The newest head region, with no cut in it: at the first span that
+    /// does not check, or at `limit`.
     Open,
     /// A head region that is not the newest, read to the `prev_end` that
     /// head region seq `successor` names: exactly at `limit`.
