@@ -1515,8 +1515,8 @@ tie. A *candidate* is a closed region whose live bytes are at most half
 of what is written in it, and at most half of its *room*, that does not
 wait, that holds no blob or part the writer is
 still to name (§R7.2: its live items are not all known yet), that no
-step has left uncleaned in the same pass, whose cleaning a call has
-not refused at its present live-byte count (below), in which no read of
+step has left uncleaned in the same pass, that an earlier refusal does
+not still leave (below), in which no read of
 a cleaning has failed under the present base head region (below), and
 that was in use when the pass began. The room of a closed region is what
 an empty region of its role can hold: for a cold region, the region less
@@ -1594,29 +1594,43 @@ To clean a victim:
    in FORMAT-v6 §10.4. Restating only the victim's rows would drop the
    stream's older live rows held in other regions, and a later carry with
    a lower `through_ts` would be refused. Operations are grouped into
-   commits of at most 4 MiB or half a region where streams allow. One
+   commits of at most 4 MiB, half a region, or what an empty region
+   holds beside an `Index` as long as the newest and a marker, whichever
+   is least, where streams allow (the *group limit*): without the last,
+   carries that each fit would be grouped, beside a large `Index`, into
+   a commit that does not. The writer reads one operation at a time and
+   commits the group before an operation that would take it past the
+   limit, and when the group reaches it, so a cleaning holds at most one
+   group and one operation in memory. A group that is refused is
+   committed one operation at a time. One
    stream's carry cannot be split, since a second carry of it would
    supersede the first's rows, so one stream's operation is a commit of
    its own when it is larger, up to an empty region's room. A victim
    holding rows of a stream whose carry does not fit even that is not
    cleaned: the `Writer` seals the stream instead (as choice 6 does), and
    `ArchiveMut`, which cannot seal, leaves the region until retention
-   frees it. Such regions are outside the bound of §R7.5.
+   frees it. Such regions are outside the bound of §R7.5. Before step 2
+   reads a row, the writer checks that the carry of every stream and
+   name with live rows in the victim fits (step 4), and refuses the
+   victim, with nothing written, if one does not: a stream's size comes
+   from the catalog, a name's from the framing and meta of its runs,
+   which are read.
 3. Copy its live segment blobs (data and caller index), verbatim, into the
    open cold region, in order of `last_ts`, in `Blobs` records of at most
    4 MiB or half a region, whichever is less (one blob alone when larger).
    Sync. Then commit `MoveBlobs` in the head naming each blob's new place.
    The blobs are split over as many `MoveBlobs` as their commits need,
-   each of at most 4 MiB or half a region of entries (unlike a carry, a
-   move can be split).
+   each of at most the group limit of entries, and of at most 4 MiB or
+   half a region of blobs, read before it is written (one blob alone when
+   larger); unlike a carry, a move can be split.
 4. Restate its live caller rows with `CarryCallerRows` and every
    document revision whose body it holds with `CarryDocument` (§R7.8).
    As in step 2, one name's `CarryCallerRows` cannot be split over
    commits, since a second one would supersede the first's rows: a
    name's live rows at or below `through_ts` must fit one commit, up to
-   an empty region's room (§R6.2). If they do not, the call is refused
-   with nothing changed, and the victim is not cleaned. The operations
-   are grouped into commits of at most 4 MiB or half a region, as in
+   an empty region's room (§R6.2). If they do not, the victim is refused
+   before step 2, with nothing written (step 2), and is not cleaned. The
+   operations are grouped into commits under the group limit, as in
    step 2, the caller rows' first and the documents' after them; one
    larger is a commit of its own. A name or document whose operation is
    refused, or whose read fails, is left out of its group and the others
@@ -1677,13 +1691,16 @@ refusals are: a stream's carry (step 2) or a name's `CarryCallerRows`
 not the first with its uuid (no `CarryDocument` can restate its body),
 refused before any step; and a row, caller row, body or blob that does
 not match its CRC (`Corrupt`), so that damage is never restated under a
-fresh CRC. Later passes do not choose a refused victim again until its
-live-byte count changes (retention, say, removes the rows that did not
-fit): its cleaning would be refused again, and the pass would repeat
-the same reads for ever. Such a region is outside the bound of §R7.5.
-A carry whose rows alone do not fit is refused before any of them is
-read, so a stream or name with many regions of live rows costs no reads
-at each pass that meets it.
+fresh CRC. Later passes do not choose a refused victim again until both
+its live-byte count and the base head region have changed: its cleaning
+would be refused again, and a pass would repeat the same reads, at every
+commit that changes its count if the count alone were the test. The
+count must change since retention, say, may remove the rows that did not
+fit or the item that does not match its CRC. Such a region is outside
+the bound of §R7.5. Whether each stream's and name's carry fits is
+checked before the victim's first row is read (step 2), so a stream or
+name with many regions of live rows costs no row reads at a pass that
+meets it; a name's check reads the framing and meta of its runs.
 
 A read of a cleaning that fails leaves the victim uncleaned in the same
 way, and the pass goes on. Later passes do not choose that victim again
@@ -1699,9 +1716,11 @@ region if it fits there.
 A cleaning stops when one of its writes or syncs fails, such as a commit
 of step 2 or 4, a `Blobs` record's or the `MoveBlobs` commit's (step 3),
 or a part's (step 5). The cleaning pass ends with it. A write that fails
-after a cleaning's last commit synced (the sync marker after it, §R2.5)
-leaves the head region as any failed write does, and ends the pass too;
-that cleaning is complete, and its victim waits. The next pass,
+after one of a cleaning's commits synced (the sync marker after it,
+§R2.5) leaves the head region as any failed write does; the commit
+returned, so the cleaning stops before its next call, which would make
+the owed change and go on in a new region, and the pass ends. After the
+cleaning's last commit, that cleaning is complete, and its victim waits. The next pass,
 after a later commit's sync, may choose the victim again. The victim
 keeps the live items that no synced commit of this cleaning has moved,
 and does not wait by the first item of *waits*, since steps 2 to 5 are
@@ -1750,11 +1769,18 @@ left owed is made by the caller's next commit, and that commit's
 failures are the caller's. No pass starts while the cleaning count holds
 more than max(2, a quarter of the regions in use) within one hour, so
 in an hour cleaning consumes at most that many plus those of the one
-pass that took it past the limit, at most a region or position for each
-of its victims; with the cap's own limit, the regions failures consume
-in an hour are bounded by the two together. After a pass that ended on a
-failure, on a handle that has met `ENOSPC`, no pass starts until the
-base head region changes: on a full volume each pass would fail again.
+pass that took it past the limit. One pass consumes at most two regions
+or positions: its first failed write or sync ends it (above), and takes
+at most the open cold region or a position held for a cold region's
+header, and the head region, which a failed sync or marker leaves. A
+pass whose failure left a change owed frees nothing; the frees at the
+end of any other pass take at most the head region, when their full
+sync fails. With the cap's own limit, the regions failures consume in
+an hour are bounded by the two together. After a pass that ended on a
+failure, on a handle that has met `ENOSPC` or in a pass that met a
+failed growth of the file, whatever its error (a file size limit, say),
+no pass starts until the base head region changes: each pass would fail
+again.
 
 **Choice 6.** A `Writer` that is about to carry a stream's live rows for
 the third time seals the stream instead (as `maybe_seal` would at its
@@ -1925,9 +1951,9 @@ their victims, each victim's live-byte count when chosen less its count
 after, for a cleaning that stopped or was refused as well. The writer
 also reports `held_positions` (§R6.3), and the closed regions outside
 the bound of §R7.5 by kind: `regions_waiting` (§R7.4, *waits*),
-`regions_uncleanable` (a refused cleaning, at the region's present
-live-byte count, or a read of a cleaning that failed under the present
-base head region), and `regions_with_stream_records` (a region holding a
+`regions_uncleanable` (a refused cleaning, until both the region's
+live-byte count and the base head region have changed, or a read of a
+cleaning that failed under the present base head region), and `regions_with_stream_records` (a region holding a
 stream's `rows_from` record, or its `carry` record with no live row,
 which cleaning does not restate, §R7.4 step 6).
 

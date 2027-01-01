@@ -5579,7 +5579,10 @@ file range, or writes past an offset with `ENOSPC`.
   victims, the first pass read 201,412,692 bytes; a name with 20 MiB of
   live caller rows, 83,924,920. `carry_groups` and `caller_rows_op` now
   compare the summed lengths with the room before reading a row: 0 bytes
-  and 38,340 bytes. Mutation `CarryReadsBeforeFitCheck`.
+  and 38,340 bytes. Mutation `CarryReadsBeforeFitCheck`. (Third round: the
+  check was per stream, inside the loop that reads, so the streams before
+  one that did not fit were still read; a name's check reads the framing
+  and meta of its runs first.)
 - **A cleaning left a region change owed when the next `Index` could not
   fit.** The commit that would shrink the catalog then failed, where with
   cleaning off it succeeded (seen at the first round's code). No pass cleans while the next `Index`, as
@@ -5593,7 +5596,10 @@ file range, or writes past an offset with `ENOSPC`.
   Step 4 now groups its operations into commits of at most 4 MiB or half
   a region, as step 2 does: 9. A name or document that is refused or not
   read is left out of its group, the others are moved, and the victim is
-  then left uncleaned. Mutation `CarryOneCommitEach`.
+  then left uncleaned. Mutation `CarryOneCommitEach`. (Third round: the
+  limit ignored the `Index`, so a group of carries that each fit could
+  be refused whole, and a refused group ended step 4 with `?`, skipping
+  the documents after it.)
 - **`carry_limit` had no test.** A victim with live rows of 30 streams,
   whose carries come to 4.5 MB, is cleaned over two commits; without the
   limit, one commit is refused and the victim left. Mutation
@@ -5634,3 +5640,74 @@ The linear sweep over the same range fails only on seeds 180 and 697.
 pass at its cap and no failed bound; 2366 held views read as evicted.
 `random_work_with_verify_after_every_end` passes seeds 301..401.
 
+
+## Step 5b, third round: what a cleaning reads, holds and consumes
+
+A review of the second round found no lost item, no wrong byte and no
+region freed too early, and four defects in what a pass costs. Each fix
+has a test in `src/archive/store/region_cleaner_cost_tests.rs` and a
+mutation (`DENDRO_REGION_MUTATION`) that turns it red; each figure
+before a fix is the review's fixture at the second round's code.
+
+- **A failed marker did not stop a cleaning.** A commit writes its sync
+  marker after its sync and drops the marker's error; the marker's
+  failure leaves the head region and makes a change owed. The cleaning's
+  next commit made the change and went on. With every marker after the
+  first failing, one pass over one victim of twelve caller names left 12
+  regions; now 1. A cleaning now stops before each call (a group's
+  commit, a `MoveBlobs`, step 5's parts) when a change is owed. Mutation
+  `FailedMarkerGoesOn`. One failure in a pass consumes at most two
+  regions or positions: the open cold region or a held cold position,
+  and the head region, which a failed sync or marker leaves. A pass whose
+  failure left a change owed frees nothing; the frees at the end of
+  another take at most the head region. A test fails each call of a pass
+  in turn, its final frees included (seen reached), and finds at most 2,
+  all in cleaning's count. §R7.4 said "at most a region or position for
+  each of its victims", which a failed `Blobs` sync (cold region and
+  head) already broke; it now says two a pass. Mutation
+  `FinalFreesAreCallers`.
+- **Carries that each fit were grouped into a commit that did not.**
+  `carry_limit` was 4 MiB or half a region, and ignored the `Index`.
+  Beside an `Index` of 2,724,336 bytes in a 4 MiB region, 20 carries of
+  about 100 KiB were refused together, the victim was never cleaned, and
+  each later 152-byte commit read 1,955,500 bytes. The limit is now also
+  the room beside the newest `Index` and a marker, less 4 KiB of slack;
+  the victim is cleaned in a few commits and the small commits read 0.
+  A group that is refused is now committed one operation at a time, and
+  an operation refused or not read goes to the victim's first stop
+  instead of ending the step with `?`. Mutations `GroupIgnoresIndexRoom`,
+  `RefusedGroupSkipsRest` (with a test limit that groups every carry).
+- **A stream that could not fit was refused after the streams before it
+  were read.** 60 streams of 180 KiB followed by one of 6.4 MiB cost
+  10,879,660 bytes of reads at each 152-byte commit. Every stream's and
+  name's size is now checked before step 2 reads a row, so a victim
+  refused for size is refused with nothing written: 0 bytes. A damaged
+  blob among 16 cost 1.2 to 1.5 MB at each segment drop, since any
+  change of the live count allowed a retry. A refused victim is now
+  chosen again only once both its live count and the base head region
+  have changed: 0 bytes at each drop, one retry after the change.
+  Mutations `FitCheckedWhileReading`, `RefusedRetriedOnCount`.
+- **Step 4 read every name's rows before its first commit.** A victim
+  with 40 names of 2.7 MiB read 110,613,240 bytes before the first carry
+  was written. Steps 2 and 4 now read one operation at a time and commit
+  a group before an operation that would take it past the limit, and
+  when it reaches the limit; step 3 reads at most 4 MiB or half a region
+  of blobs a `MoveBlobs` (one blob alone when larger). A test asserts
+  under 4 MiB read before the first carry. Mutation `GroupsBuiltFirst`.
+- **A failed growth that is not `ENOSPC` never paused cleaning.** With
+  growth failing (`EFBIG`, say), each 10-byte commit read 1,228,800
+  bytes; a pass that met a failed growth now pauses cleaning as after
+  `ENOSPC`, until the head region changes: 0. Mutation
+  `GrowthFailureNoPause`.
+- **Four mutations passed every cleaner test**; each now has one:
+  `CleanPausedForGood` (cleaning never resumes after a failed pass on a
+  full volume), `UnreadForGood` (a read that failed once leaves its
+  region for good), `StopLeavesChangeOwed` (a change a cleaning could not
+  start is left owed), `FinalFreesAreCallers` (above).
+
+Spec text corrected with the code: §R7.4's candidate rule and refusal
+paragraph (the retry rule, and the size checks before any row is read,
+which for a name read the framing and meta of its runs), steps 2 to 4
+(the group limit, one operation at a time, a refused group), the stop
+on a failed marker, and the cap paragraph's figure; §R7.7's
+`regions_uncleanable`.

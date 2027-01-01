@@ -92,9 +92,8 @@ fn a_failed_marker_stops_the_cleaning_before_its_next_call() {
 /// (the open cold region or a held position, and the head region), all in
 /// cleaning's count and none in the cap's.
 ///
-/// Red under `PassGoesOnAfterFailure` and `FailedMarkerGoesOn` does not
-/// apply (one failure only); the case of a failure in the frees is seen
-/// (`in_frees`), and is red under `FinalFreesAreCallers`.
+/// The case of a failure in the frees at the end of a pass is seen
+/// (`in_frees`). Red under `FinalFreesAreCallers`.
 #[test]
 fn one_failure_in_a_pass_consumes_at_most_two_regions() {
     let (mut most, mut failed, mut in_frees) = (0, 0, 0);
