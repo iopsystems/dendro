@@ -166,9 +166,40 @@ prerelease, but does not publish to crates.io.
   region header's write and loses the growth of the file before it, so
   the header cannot read again beside a later header with its `seq`; the
   open fails when that write or sync fails.
-  A region writer refuses `ArchiveMut::rebase`, and refuses a v4 or v5
-  file, with `Error::UnsupportedFeature` (`Error::ReadV5Disabled` for a
-  v4 or v5 file without the `read-v5` feature).
+  A region writer refuses `ArchiveMut::rebase` with
+  `Error::UnsupportedFeature`. It converts a v4 or v5 file in place, as
+  `ArchiveMut::open` does, to a region file (`Error::ReadV5Disabled`
+  without the `read-v5` feature); a v4 or v5 file with a blob that does
+  not fit a region, such as a 9 MiB segment at the default 8 MiB
+  regions, is refused and left unchanged, and a larger `region_bytes`
+  converts it. `Archive::snapshot_into` and
+  `Archive::serialize` of a region file write a region file of the same
+  `region_bytes`, with each head region filled before the next; a linear
+  file still gives a linear file. Into a region file, these copies, the
+  conversion and `rewrite::copy_sources_into` and
+  `copy_sources_into_as_copies` write rows first, segments in order of
+  their last timestamp, and documents last, and a copy of a region file
+  reads its blobs ahead, oldest region first, up to 256 MiB, each
+  released when the copy uses it and the rest when the copy returns. A
+  copy of a region file is whole regions, at least one, and is refused,
+  writing no file, when a segment, a document or one row (a caller row
+  with its name) that filled most of a source region no longer fits
+  beside the copy's `Index`, which holds the rows and clock offsets
+  copied before the segments, or when many small caller rows, each
+  operation of which adds an entry to the `Index`, no longer fit. Into a
+  region file, `snapshot_into`, `serialize` and the conversion write the
+  rows of one stream or one name in operations of at most 256 KiB of
+  rows, each row counted with 36 bytes of meta and the operation's name
+  not counted, or of fewer rows when an operation fits neither the head
+  region nor an empty region beside the `Index`, or of one larger row;
+  `copy_sources_into*` stage the rows of one stream or one name as one
+  operation.
+  `copy_sources_into` into a region file is one commit, as into a linear
+  one, so a copy larger than a region is refused with nothing written.
+  Behind `test-support`: `ArchiveMut::create_with_layout_and_faults` and
+  `ArchiveMut::open_with_layout_and_faults`, and `DENDRO_TEST_LAYOUT=regions`
+  (or `regions:<MiB>`), under which `ArchiveMut::create` and
+  `ArchiveMut::open` write the regions layout.
 - `SpaceStats::regions` (`RegionSpaceStats`): for a region file, the
   region size, regions in the file and in use, live and in-use bytes,
   regions left after a failure, failed punches, and held positions.
@@ -181,6 +212,15 @@ prerelease, but does not publish to crates.io.
 
 ### Changed
 
+- `rewrite::copy_sources_into` and `copy_sources_into_as_copies` start
+  again when a blob they read is gone under the reader
+  (`Error::Evicted`), with nothing staged from the run that met it, three
+  runs in all, as `Archive::snapshot_into` does (FORMAT-v6.md §11.3); and
+  they stage every source's rows before the segments, which go in order
+  of their last timestamp, then the stream bounds and documents. Inside a
+  caller's `Archive::read_snapshot`, these copies and `snapshot_into` and
+  `serialize` run once and return `Error::Evicted`, rather than open the
+  file again and move the caller's view.
 - FORMAT-v6.md §14.6 now states the rule for the four reserved fields of a
   version 6 file's header: a reader refuses a file with a non-zero value
   in any of them with `Error::UnsupportedFeature`, and a later 6.x may use

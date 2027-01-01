@@ -1,17 +1,24 @@
 //! Dense copies of a view: the rebase's copy (FORMAT-v6.md §10.6 step 2),
-//! `snapshot_into` and `serialize` (§11.2). The copy holds the view's
-//! content in commits, live rows and caller rows before segments, then an
-//! `Index` and `Closed`. A snapshot holds each stream's segments together
-//! in commits of at most 64 MiB of blobs; a rebase holds every segment in
-//! order of `last_ts`, in commits of at most 4 MiB.
+//! `snapshot_into` and `serialize` (§11.2, FORMAT-v6-regions §R9). The
+//! copy holds the view's content in commits, live rows and caller rows
+//! before segments, documents last, then an `Index` and `Closed`. A
+//! snapshot of a linear file holds each stream's segments together in
+//! commits of at most 64 MiB of blobs; a rebase holds every segment in
+//! order of `last_ts`, in commits of at most 4 MiB. A snapshot of a region
+//! file is a region file with the same `region_bytes`, its segments in
+//! order of `last_ts`, each commit as long as the head region it starts in
+//! has room for, so that head regions fill in order (§R9); the region
+//! writer writes the `Index` at each region start and before `Closed`, and
+//! moves entries into parts when one would exceed T (§R3.1).
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::super::v6::catalog::Catalog;
 use super::super::v6::fault::Faults;
-use super::super::v6::ops::{AddSource, Op, PutDocument, SegmentOp, WalRowOp};
-use super::super::v6::writer::LogWriter;
+use super::super::v6::ops::{halve_rows, op_lens, AddSource, Op, PutDocument, SegmentOp, WalRowOp};
+use super::super::v6::writer::regions::{commit_record_len, RowOps};
+use super::super::v6::writer::{LayoutChoice, LogWriter};
 use super::{read_failed, Archive};
 use crate::error::{Error, Result};
 
@@ -25,10 +32,6 @@ const BATCH_BYTES: usize = 64 << 20;
 /// together, since they are adjacent in `last_ts`, and the commit is dead
 /// once the last of them is dropped: a smaller commit is freed sooner.
 const SEGMENT_BATCH_BYTES: usize = 4 << 20;
-
-/// How many times a copy starts again when a blob it needs is evicted
-/// under it (§11.2).
-const ATTEMPTS: usize = 3;
 
 /// How a copy lays out its segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +82,10 @@ struct Batcher<'a> {
     /// [`DeadlineGate`] picks.
     deadline: Option<Instant>,
     gate: DeadlineGate,
+    /// On a region file: the meta and body lengths of the ops pushed so
+    /// far, and the longest record the commit may be, which
+    /// [`LogWriter::region_room`] gave when its first op was pushed.
+    room: Option<(u64, u64, u64)>,
 }
 
 impl<'a> Batcher<'a> {
@@ -90,12 +97,49 @@ impl<'a> Batcher<'a> {
             limit: BATCH_BYTES,
             deadline,
             gate: DeadlineGate::default(),
+            room: None,
         }
     }
 
     fn push(&mut self, op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
+        if self.w.region_room().is_some() {
+            return self.push_region(op, bytes);
+        }
         if !self.ops.is_empty() && self.bytes + bytes > self.limit {
             self.flush()?;
+        }
+        self.bytes += bytes;
+        self.ops.push(op);
+        Ok(())
+    }
+
+    /// [`push`](Self::push) on a region file (FORMAT-v6-regions §R9): a
+    /// commit ends where the next op would take its record past the room
+    /// the head region had when the commit's first op was pushed. A commit
+    /// whose first op does not fit that room is sized to an empty region's,
+    /// since the writer changes region before writing it.
+    fn push_region(&mut self, mut op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
+        let (m, b) = op_lens(&op);
+        if let Some((meta, body, room)) = self.room {
+            if !self.ops.is_empty() && commit_record_len(meta + m, body + b) > room {
+                self.flush()?;
+            }
+        }
+        if self.ops.is_empty() {
+            let room = self.w.region_batch_room(m, b).expect("a region file");
+            if commit_record_len(4 + m, b) > room {
+                // A row operation too long for the room beside a large
+                // `Index` is halved, since its rows may each fit.
+                if let Some(rest) = halve_rows(&mut op) {
+                    self.push_region(op, bytes / 2)?;
+                    return self.push_region(rest, bytes - bytes / 2);
+                }
+            }
+            self.room = Some((4, 0, room));
+        }
+        if let Some((meta, body, _)) = &mut self.room {
+            *meta += m;
+            *body += b;
         }
         self.bytes += bytes;
         self.ops.push(op);
@@ -128,7 +172,10 @@ impl<'a> Batcher<'a> {
 }
 
 /// Write the view's content into `w`, its segments laid out as `layout`
-/// says. Past `deadline`, a commit fails and the copy stops (§10.6).
+/// says, or, when `w` writes a region file, in order of `last_ts` (§R9).
+/// Past `deadline`, a commit fails and the copy stops (§10.6). On a reader
+/// of a region file, the blobs are read ahead oldest region `seq` first
+/// ([`Archive::prefetch`]).
 pub(super) fn copy(
     db: &Archive,
     w: &mut LogWriter,
@@ -137,6 +184,10 @@ pub(super) fn copy(
 ) -> Result<()> {
     db.read_snapshot(|db| {
         let catalog: Catalog = db.state.borrow().catalog().clone();
+        if db.reads_regions() {
+            db.prefetch(db.copy_refs(&|_, _| true, i64::MIN, i64::MAX)?)?;
+        }
+        let regions = w.region_room().is_some();
         let mut b = Batcher::new(w, deadline);
         for (&sid, s) in &catalog.sources {
             b.push(
@@ -200,8 +251,16 @@ pub(super) fn copy(
                         )?;
                     }
                 }
-                let mut rows = Vec::with_capacity(st.live.len());
-                let mut n = 0;
+                let push = |b: &mut Batcher, (rows, n)| {
+                    b.push(
+                        Op::WalRows {
+                            source_id: sid,
+                            rows,
+                        },
+                        n,
+                    )
+                };
+                let mut ops = RowOps::new(regions);
                 for (&ts, r) in &st.live {
                     let row = db.blob_at(r.row, |c| {
                         c.sources
@@ -210,34 +269,23 @@ pub(super) fn copy(
                             .and_then(|st| st.live.get(&ts))
                             .map(|r| r.row)
                     })?;
-                    n += row.len();
-                    rows.push(WalRowOp {
+                    let n = row.len();
+                    let op = WalRowOp {
                         stream_id: stid,
                         ts,
                         wall_offset: r.wall_offset,
                         row,
-                    });
+                    };
+                    if let Some(full) = ops.add(op, n) {
+                        push(&mut b, full)?;
+                    }
                 }
-                if !rows.is_empty() {
-                    b.push(
-                        Op::WalRows {
-                            source_id: sid,
-                            rows,
-                        },
-                        n,
-                    )?;
+                if let Some(last) = ops.finish() {
+                    push(&mut b, last)?;
                 }
             }
             for name in s.caller.keys() {
-                let refs = db.caller_rows_of(i64::from(sid), name, i64::MIN, i64::MAX)?;
-                let mut rows = Vec::with_capacity(refs.len());
-                let mut n = 0;
-                for (ts, r) in refs {
-                    let blob = db.caller_blob(i64::from(sid), name, ts, r)?;
-                    n += blob.len();
-                    rows.push((ts, blob));
-                }
-                if !rows.is_empty() {
+                let push = |b: &mut Batcher, (rows, n)| {
                     b.push(
                         Op::CallerRows {
                             source_id: sid,
@@ -245,7 +293,18 @@ pub(super) fn copy(
                             rows,
                         },
                         n,
-                    )?;
+                    )
+                };
+                let mut ops = RowOps::new(regions);
+                for (ts, r) in db.caller_rows_of(i64::from(sid), name, i64::MIN, i64::MAX)? {
+                    let blob = db.caller_blob(i64::from(sid), name, ts, r)?;
+                    let n = blob.len();
+                    if let Some(full) = ops.add((ts, blob), n) {
+                        push(&mut b, full)?;
+                    }
+                }
+                if let Some(last) = ops.finish() {
+                    push(&mut b, last)?;
                 }
             }
         }
@@ -265,12 +324,16 @@ pub(super) fn copy(
                 })
             })
             .collect();
-        if layout == Layout::Retention {
+        if layout == Layout::Retention || regions {
             // Each commit then holds segments that leave retention at about
             // the same time, and dies with the last of them; commits die in
             // the order they were written. A stream's segments do not
-            // overlap in time, so each stream's stay in `seq` order.
+            // overlap in time, so each stream's stay in `seq` order. In a
+            // region file a region empties as the segments in it leave
+            // retention, so it empties whole sooner (§R9).
             order.sort_unstable();
+        }
+        if layout == Layout::Retention && !regions {
             b.flush()?;
             b.limit = SEGMENT_BATCH_BYTES;
         }
@@ -304,7 +367,7 @@ pub(super) fn copy(
                 n,
             )?;
         }
-        if layout == Layout::Retention {
+        if layout == Layout::Retention && !regions {
             // A commit holding a document stays live (§10.2), so the
             // documents do not share one with segments.
             b.flush()?;
@@ -339,24 +402,19 @@ pub(super) fn copy(
     })
 }
 
-/// Retry `f` while a blob it needs is evicted under it.
-fn retrying<T>(db: &Archive, mut f: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut last = None;
-    for _ in 0..ATTEMPTS {
-        match f() {
-            Err(Error::Evicted { what }) => {
-                last = Some(Error::Evicted { what });
-                db.reopen()?;
-            }
-            other => return other,
-        }
+/// The layout a copy of `db` is written in: its own (§R9).
+fn layout_of(db: &Archive) -> LayoutChoice {
+    match db.state.borrow().header().region_bytes {
+        Some(n) => LayoutChoice::Regions(n),
+        None => LayoutChoice::Linear,
     }
-    Err(last.expect("at least one attempt"))
 }
 
 pub(super) fn serialize(db: &Archive) -> Result<Vec<u8>> {
-    retrying(db, || {
-        let mut w = LogWriter::create_in_memory("<memory>", Faults::none())?.index_at_close_only();
+    let layout = layout_of(db);
+    db.restarting(|db| {
+        let mut w = LogWriter::create_in_memory_as("<memory>", Faults::none(), layout)?
+            .index_at_close_only();
         copy(db, &mut w, Layout::Streams, None)?;
         w.close_in_place()?;
         Ok(w.into_memory().expect("an in-memory writer"))
@@ -374,24 +432,26 @@ pub(super) fn snapshot_into(db: &Archive, dest: &Path) -> Result<()> {
         tmp.push(format!("{b:02x}"));
     }
     let tmp = PathBuf::from(tmp);
-    let result = retrying(db, || {
-        let _ = std::fs::remove_file(&tmp);
-        let mut w = LogWriter::create(&tmp, Faults::none())?.index_at_close_only();
-        copy(db, &mut w, Layout::Streams, None)?;
-        w.close()
-    })
-    .and_then(|()| {
-        let faults = Faults::none();
-        super::super::v6::sys::rename_noreplace(&tmp, dest, &faults).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::AlreadyExists(dest.to_path_buf())
-            } else {
-                read_failed(&dest.display().to_string(), e)
-            }
-        })?;
-        super::super::v6::sys::sync_dir(dest, &faults)
-            .map_err(|e| read_failed(&dest.display().to_string(), e))
-    });
+    let layout = layout_of(db);
+    let result = db
+        .restarting(|db| {
+            let _ = std::fs::remove_file(&tmp);
+            let mut w = LogWriter::create_as(&tmp, Faults::none(), layout)?.index_at_close_only();
+            copy(db, &mut w, Layout::Streams, None)?;
+            w.close()
+        })
+        .and_then(|()| {
+            let faults = Faults::none();
+            super::super::v6::sys::rename_noreplace(&tmp, dest, &faults).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    Error::AlreadyExists(dest.to_path_buf())
+                } else {
+                    read_failed(&dest.display().to_string(), e)
+                }
+            })?;
+            super::super::v6::sys::sync_dir(dest, &faults)
+                .map_err(|e| read_failed(&dest.display().to_string(), e))
+        });
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

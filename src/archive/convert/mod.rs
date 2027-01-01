@@ -20,7 +20,8 @@ use super::sqlite;
 use super::store::{mint_uuid, Archive};
 use super::types::{Revision, SourceRow};
 use super::v6::fault::Faults;
-use super::v6::ops::{AddSource, Op, PutDocument, SegmentOp, WalRowOp};
+use super::v6::ops::{halve_rows, op_lens, AddSource, Op, PutDocument, SegmentOp, WalRowOp};
+use super::v6::writer::regions::{commit_record_len, RowOps};
 use super::v6::writer::LogWriter;
 use crate::error::{Error, Result};
 
@@ -41,7 +42,12 @@ pub(crate) use in_place::in_place;
 
 /// The in-place conversion, which has no filesystem to run on here.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub(crate) fn in_place(path: &Path, _v: i64, _faults: Faults) -> Result<Option<LogWriter>> {
+pub(crate) fn in_place(
+    path: &Path,
+    _v: i64,
+    _faults: Faults,
+    _layout: super::v6::writer::LayoutChoice,
+) -> Result<Option<LogWriter>> {
     Err(Error::Message(format!(
         "{}: converting a v4 or v5 archive in place needs a filesystem",
         path.display()
@@ -52,16 +58,44 @@ pub(crate) fn in_place(path: &Path, _v: i64, _faults: Faults) -> Result<Option<L
 /// larger (§10.6 step 2).
 const BATCH_BYTES: usize = 64 << 20;
 
-/// Commits ops in batches of about [`BATCH_BYTES`] of blobs.
+/// Commits ops in batches of about [`BATCH_BYTES`] of blobs; into a region
+/// file, in commits as long as the head region each starts in has room
+/// for, so that head regions fill in order (FORMAT-v6-regions §R9).
 struct Batcher<'a> {
     w: &'a mut LogWriter,
     ops: Vec<Op<Vec<u8>>>,
     bytes: usize,
+    /// Into a region file: the meta and body lengths of the ops pushed so
+    /// far, and the longest record the commit may be.
+    room: Option<(u64, u64, u64)>,
 }
 
 impl Batcher<'_> {
-    fn push(&mut self, op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
-        if !self.ops.is_empty() && self.bytes + bytes > BATCH_BYTES {
+    fn push(&mut self, mut op: Op<Vec<u8>>, bytes: usize) -> Result<()> {
+        if self.w.region_room().is_some() {
+            let (m, b) = op_lens(&op);
+            if let Some((meta, body, room)) = self.room {
+                if !self.ops.is_empty() && commit_record_len(meta + m, body + b) > room {
+                    self.flush()?;
+                }
+            }
+            if self.ops.is_empty() {
+                let room = self.w.region_batch_room(m, b).expect("a region file");
+                if commit_record_len(4 + m, b) > room {
+                    // A row operation too long for the room beside a large
+                    // `Index` is halved, since its rows may each fit.
+                    if let Some(rest) = halve_rows(&mut op) {
+                        self.push(op, bytes / 2)?;
+                        return self.push(rest, bytes - bytes / 2);
+                    }
+                }
+                self.room = Some((4, 0, room));
+            }
+            if let Some((meta, body, _)) = &mut self.room {
+                *meta += m;
+                *body += b;
+            }
+        } else if !self.ops.is_empty() && self.bytes + bytes > BATCH_BYTES {
             self.flush()?;
         }
         self.bytes += bytes;
@@ -84,6 +118,9 @@ impl Batcher<'_> {
 /// whose ids have no gaps keeps them.
 type Ids = Vec<(i64, u32)>;
 
+/// One stream's caller indexes by segment `seq`.
+type Indexes = BTreeMap<u64, Option<Vec<u8>>>;
+
 fn differs(what: &str, detail: impl std::fmt::Display) -> Error {
     Error::Message(format!(
         "copying {what} forward to v6: the copy differs from the source: {detail}"
@@ -97,10 +134,12 @@ fn differs(what: &str, detail: impl std::fmt::Display) -> Error {
 fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) -> Result<Ids> {
     let sources = src.read_sources()?;
     let mut ids = Ids::new();
+    let regions = w.region_room().is_some();
     let mut b = Batcher {
         w,
         ops: Vec::new(),
         bytes: 0,
+        room: None,
     };
     let mut streams_of: Vec<Vec<String>> = Vec::new();
     let mut seen = HashSet::new();
@@ -186,68 +225,105 @@ fn copy(src: &sqlite::Archive, w: &mut LogWriter, mut on_segment: impl FnMut()) 
             if live.is_empty() {
                 continue;
             }
-            let n = live.iter().map(|r| r.row.len()).sum();
-            let rows = live
-                .into_iter()
-                .map(|r| WalRowOp {
-                    stream_id: stream_id(j).expect("checked above"),
+            let stid = stream_id(j)?;
+            let mut ops = RowOps::new(regions);
+            let mut groups = Vec::new();
+            for r in live {
+                let n = r.row.len();
+                let op = WalRowOp {
+                    stream_id: stid,
                     ts: r.ts,
                     wall_offset: r.wall_offset,
                     row: r.row,
-                })
-                .collect();
-            b.push(
-                Op::WalRows {
-                    source_id: id,
-                    rows,
-                },
-                n,
-            )?;
+                };
+                groups.extend(ops.add(op, n));
+            }
+            groups.extend(ops.finish());
+            for (rows, n) in groups {
+                b.push(
+                    Op::WalRows {
+                        source_id: id,
+                        rows,
+                    },
+                    n,
+                )?;
+            }
         }
         for name in src.caller_row_streams(s.id)? {
-            let rows = src.read_caller_rows(s.id, &name, i64::MIN, i64::MAX)?;
-            if rows.is_empty() {
-                continue;
+            let mut ops = RowOps::new(regions);
+            let mut groups = Vec::new();
+            for r in src.read_caller_rows(s.id, &name, i64::MIN, i64::MAX)? {
+                let n = r.blob.len();
+                groups.extend(ops.add((r.ts, r.blob), n));
             }
-            let n = rows.iter().map(|r| r.blob.len()).sum();
-            b.push(
-                Op::CallerRows {
-                    source_id: id,
-                    name,
-                    rows: rows.into_iter().map(|r| (r.ts, r.blob)).collect(),
-                },
-                n,
-            )?;
+            groups.extend(ops.finish());
+            for (rows, n) in groups {
+                b.push(
+                    Op::CallerRows {
+                        source_id: id,
+                        name: name.clone(),
+                        rows,
+                    },
+                    n,
+                )?;
+            }
         }
         streams_of.push(streams);
     }
+    // Each stream's segments together, in `seq` order (§11.2); into a
+    // region file, every segment in order of `last_ts` (FORMAT-v6-regions
+    // §R9), stable so that a stream's keep `seq` order.
+    let mut order = Vec::new();
     for ((v5, id), streams) in ids.iter().zip(&streams_of) {
         for (j, name) in streams.iter().enumerate() {
-            let indexes: BTreeMap<u64, Option<Vec<u8>>> =
-                src.read_segment_indexes(*v5, name)?.into_iter().collect();
             for (seq, meta) in src.read_segment_meta(*v5, name)? {
-                let data = src.read_segment_bytes(*v5, name, seq)?.ok_or_else(|| {
-                    Error::Message(format!("segment {seq} of {name} vanished during the copy"))
-                })?;
-                let index = indexes.get(&seq).cloned().flatten();
-                let n = data.len() + index.as_ref().map_or(0, Vec::len);
-                b.push(
-                    Op::Segment(SegmentOp {
-                        source_id: *id,
-                        stream_id: stream_id(j)?,
-                        seq,
-                        rows: meta.rows,
-                        first_ts: meta.first_ts,
-                        last_ts: meta.last_ts,
-                        dropped_leading: 0,
-                        data,
-                        index,
-                    }),
-                    n,
-                )?;
-                on_segment();
+                order.push((meta.last_ts, *v5, *id, j, seq, meta));
             }
         }
+    }
+    if regions {
+        order.sort_by_key(|g| g.0);
+    }
+    // Each stream's caller indexes, read at its first segment and dropped
+    // after its last, with how many of its segments are still to copy.
+    let mut left: HashMap<(i64, usize), usize> = HashMap::new();
+    for g in &order {
+        *left.entry((g.1, g.3)).or_default() += 1;
+    }
+    let mut indexes: HashMap<(i64, usize), Indexes> = HashMap::new();
+    for (_, v5, id, j, seq, meta) in order {
+        let name = &streams_of[usize::try_from(id - 1).expect("a source id from 1")][j];
+        if let std::collections::hash_map::Entry::Vacant(e) = indexes.entry((v5, j)) {
+            e.insert(src.read_segment_indexes(v5, name)?.into_iter().collect());
+        }
+        let data = src.read_segment_bytes(v5, name, seq)?.ok_or_else(|| {
+            Error::Message(format!("segment {seq} of {name} vanished during the copy"))
+        })?;
+        let index = indexes
+            .get_mut(&(v5, j))
+            .and_then(|m| m.remove(&seq))
+            .flatten();
+        let n_left = left.get_mut(&(v5, j)).expect("counted above");
+        *n_left -= 1;
+        if *n_left == 0 {
+            indexes.remove(&(v5, j));
+        }
+        let n = data.len() + index.as_ref().map_or(0, Vec::len);
+        b.push(
+            Op::Segment(SegmentOp {
+                source_id: id,
+                stream_id: stream_id(j)?,
+                seq,
+                rows: meta.rows,
+                first_ts: meta.first_ts,
+                last_ts: meta.last_ts,
+                dropped_leading: 0,
+                data,
+                index,
+            }),
+            n,
+        )?;
+        on_segment();
     }
     let revisions = src.export_documents()?;
     let uuid_of: HashMap<i64, String> = revisions

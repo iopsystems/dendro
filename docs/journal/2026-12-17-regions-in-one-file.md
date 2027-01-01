@@ -5376,3 +5376,474 @@ lost-marker defect above), and both full crash sweeps (13689 power
 losses in the first, and 4914 runs with a failed move; corrected
 2026-12-31: this said 4914 of the power losses came after a failed
 move, but the count includes runs in which no power loss happened).
+
+## Step 6: copies, conversion and the publisher
+
+**What was built.** Plan step 6, from main with the writer's parts
+(#179) merged.
+
+- *The region writer in memory.* The writer's calls on the file
+  (`write_at`, `sync`, `grow_to`, `write_zeros`, `punch`, the block
+  size, a slot read) go through `Media`, so a region file can be built
+  in a buffer. `LogWriter::create_in_memory_as` and `create_on_as` take
+  a layout. This is what `serialize` of a region file needs.
+- *Dense copies* (§R9). `snapshot_into` and `serialize` write the
+  source's layout: a region file with its `region_bytes`, or a linear
+  file as before (`dense.rs`, `layout_of`). Into a region file the copy
+  writes rows and caller rows, then every segment in order of
+  `last_ts`, then documents. Each commit is sized to the room the head
+  region has when its first operation is pushed, or to an empty
+  region's when that operation does not fit there
+  (`LogWriter::region_room`, `region_batch_room`). Round 1 took an
+  empty region less the larger of T and the newest `Index`, 64 bytes of
+  `INDEX_SLACK` and 64 KiB of `ROOM_SLACK`; the second round below
+  replaced that with the change's `Index` as planned.
+  The writer itself writes the `Index` at each region start and before
+  `Closed`, moving entries into parts when one would exceed T, so the
+  copy only has to fill regions. Operation lengths come from
+  `ops::op_lens`, which encodes an operation's meta without copying or
+  checksumming its blobs.
+- *Reading the source* (`copy_read.rs`). A copy of a region file reads
+  the blobs it needs ahead of its writes, sorted by region `seq` and then
+  log address, up to 256 MiB (`PREFETCH_BYTES`); the rest are read as
+  the copy writes them. The read-ahead lives on the `Archive`, is taken
+  by the copy's own blob reads (`read_blob`), and is emptied when the
+  copy's `restarting` returns (since the second round; before, when the
+  outermost `read_snapshot` returned) and when the view is opened again.
+  `Archive::restarting` runs a copy in one view and, on `Evicted`, opens
+  the file again and runs it again, three runs in all; inside a caller's
+  `read_snapshot` it runs once, since opening again would move the
+  caller's view. `snapshot_into`, `serialize` and `copy_sources_into*`
+  use it. Before this step `copy_sources_into*` did not restart at all,
+  though FORMAT-v6.md §11.3 said they did.
+- *`copy_sources_into*`.* Every carried source's rows, caller rows and
+  clock observations are staged first, then every segment in order of
+  `last_ts` (a materialized tail segment among them), then the stream
+  bounds, then the documents. Bounds after segments is only the order
+  used: a segment staged below a bound recorded first is not refused,
+  and moving the bounds first breaks no test. One order for both destination layouts, as
+  FORMAT-v6.md §11.3 already stated for rows before segments.
+- *Conversion.* `ArchiveMut::open_with_layout(path, Layout::Regions)`
+  of a v4 or v5 file converts it in place to a region file, by the same
+  steps as the linear conversion; only the copy's writer and the
+  writer adopted at step 8 differ. The copy orders segments by
+  `last_ts` into a region file and sizes commits as the dense copy does.
+  The readers' conversions (`Archive::open`, `open_bytes`,
+  `copy_forward`) still write linear copies.
+- *The publisher* already read through `read_synced`, whose region view
+  is §R8's synced view; nothing in it changed.
+- *Testing on both layouts.* With `test-support`,
+  `DENDRO_TEST_LAYOUT=regions` (or `regions:<MiB>`) makes
+  `ArchiveMut::create` and `ArchiveMut::open`, and so `Writer` and
+  `Subscriber`, write the regions layout. Each replication test file
+  has a test that runs the file's binary again in a child with it set,
+  the tests that write a commit over 8 MiB on 128 MiB regions, and
+  checks the child writes region files (header bit 0).
+  `tests/convert.rs` loops over both layouts in each test that opens a
+  v4 or v5 file for writing; `convert-open` takes `--regions`.
+
+**Public API.** Added: `ArchiveMut::create_with_layout_and_faults` and
+`ArchiveMut::open_with_layout_and_faults`, both behind `test-support`.
+Changed: `ArchiveMut::open_with_layout` with `Layout::Regions` converts
+a v4 or v5 file where it refused one; `snapshot_into` and `serialize` of
+a region file return a region file; `copy_sources_into*` restart on
+`Evicted` and stage in the order above.
+
+**Directed tests and the mutations each was seen red under.**
+
+| test | mutation |
+|---|---|
+| `copy_tests::a_snapshot_of_a_region_file_is_a_dense_region_file_with_its_contents` | `layout_of` returns `Linear`; the copy not sorted by `last_ts` into a region file |
+| `copy_tests::a_copy_restarts_when_a_region_it_reads_is_freed_and_reused` | read-ahead sorted newest `seq` first; `ATTEMPTS` 1 |
+| `copy_tests::a_copy_that_meets_evicted_on_every_run_fails_after_three` | `ATTEMPTS` 1; `ATTEMPTS` 4 |
+| `copy_tests::copy_sources_into_each_pair_of_layouts_carries_the_contents` | `copy_sources_into`'s segments not sorted by `last_ts` |
+| `copy_tests::copy_sources_into_restarts_on_evicted` | `copy_sources` in `read_snapshot` in place of `restarting` |
+| `tests/convert.rs` `an_in_place_conversion_interrupted_at_any_call_loses_nothing`, `archive_mut_open_of_a_repeated_source_uuid_keeps_later_ones_under_fresh_uuids` (regions runs) | `in_place` writes the linear layout whatever the writer's |
+| `tests/publish_synced.rs` `an_unsynced_commit_of_a_region_file_is_not_published` | the publisher's `read_synced` calls replaced by `read_snapshot`; `read_synced`'s region view opened and refreshed with `synced` false |
+| `convert::tests::a_regions_writer_converts_a_v5_file_in_place` | `ArchiveMut::open_with_layout` converts to the linear layout whatever its argument |
+| `convert::tests::a_large_v5_file_converts_to_a_dense_region_file` | the conversion's segments not sorted by `last_ts` into a region file |
+| `every_test_here_passes_on_region_files` (seen in `tests/publish_synced.rs`) | `DENDRO_TEST_LAYOUT` ignored, every create linear |
+
+`tests/regions_open.rs` asserted that a copy of a region file is linear;
+it is now `a_region_file_copies_to_a_region_file`, and checks that both
+copies open for writing only with the source's layout.
+
+The two restart tests free and reuse a region with a second handle,
+`ArchiveMut` on the same file, from a hook the read-ahead calls after
+each blob (`copy_read::set_after_read`): the region the first read came
+from is freed (`free_for_test`, a tombstone and a punch) and the next
+head region takes its position, so the second read in it is `Evicted`.
+The every-run test frees one region per run, three regions in all, and
+asserts two restarts and `Evicted`. The snapshot test's recording, with
+T at 6 KiB, has three sources of 40 metadata keys and 240 segments of
+48 KiB; its copies span at least three head regions, each `Index` is
+at most T, and the newest names parts. `check_dense` also asserts each
+head region but the last holds all but less than two segments and T of
+its room.
+
+The conversion crash test runs its fault sweep (every call of a
+fault-free run failed in turn, once as a crash and once alone) for each
+layout; the call count is measured per layout.
+
+**Counts at this round's code.** `cargo test --all-features --no-fail-fast`:
+1070 passed, 14 ignored, in 63 test targets; `cargo test
+--no-default-features --features archive`: 519 passed, 2 ignored. The
+regions sweep `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0
+1000 4` passes every seed; the linear sweep over the same range fails only
+on seeds 180 and 697.
+
+### Second round: the review's findings
+
+The review reproduced two blocking findings; both are fixed, each with
+tests that fail without the fix.
+
+- *All rows of one stream or one name were one operation.* An operation
+  is not split between commits, and a commit fits one region, so 1,000
+  caller rows of 10 KiB under one name at 8 MiB regions failed in
+  `snapshot_into`, `serialize` and a v5 conversion ("a commit of
+  10264088 bytes does not fit a region"). Into a region file, a copy now
+  starts a new row operation every 256 KiB of blobs, unless one row is
+  larger (`ROW_OP_BYTES`, `RowOps` in `writer/regions.rs`, shared by
+  `dense.rs` and `convert/mod.rs`). A linear copy still puts every row of
+  a stream, or of a name, in one operation.
+- *Commits were sized beside the newest `Index` plus 64 KiB.* The region
+  change before a commit writes an `Index` of everything committed
+  since, and when what is committed is entries that do not move into
+  parts (documents, clock offsets), that `Index` grows by more than any
+  fixed slack: at 4 MiB regions, 12,000 documents of 250 bytes then 30 of
+  100 KiB, or 120,000 clock offsets before 12 segments of 300 KiB, failed
+  ("does not fit a region of 4194304 bytes less the region change's
+  Index of 1212336 bytes"). `region_batch_room` now sizes a commit whose
+  first operation does not fit the head region from
+  `plan(&catalog).len + INDEX_SLACK`, the measure `region_commit` uses,
+  and `ROOM_SLACK` is gone. `plan` runs only for such a commit, which
+  then changes region, so at most once more per region change than
+  before; the change plans the same catalog again.
+
+Also fixed or stated:
+
+- A copy whose segment filled most of a region beside a small `Index`
+  in the source, after which entries that stay inline grew the `Index`
+  (a segment of 4 MiB less 100 KiB, then 20,000 clock offsets), is
+  refused: the copy writes rows and offsets before segments. Not
+  redesigned; stated on `snapshot_into`, `serialize` and in §R9, and
+  tested as refused with no file left.
+- `copy_sources_into*` say that into a region file the transaction must
+  fit one region beside its `Index`, and is refused with nothing written
+  otherwise; a test checks the destination's bytes are unchanged.
+- The reason round 1 gave for staging stream bounds after segments, that
+  a bound above them would refuse them, was false: a segment staged
+  below a recorded bound is accepted, and bounds first breaks no test.
+  It is only the order used.
+- The rerun on region files (`tests/support/region_files.rs`) passed when
+  the child ran only the probe test. It now lists the binary's tests
+  (`--list`) and requires the child to pass or ignore every one it should
+  run.
+- The conversion crash sweep into regions ran 15 calls in one region. An
+  in-crate sweep (`convert::tests::a_conversion_to_regions_with_changes_and_parts_interrupted_at_any_call_loses_nothing`)
+  converts two sources of 30 segments of 150 KiB with T small: 36 calls,
+  three head regions, and parts named by the newest `Index`, each asserted.
+  Each crash and failure point leaves the v5 file or the copy with the
+  file's contents, and the next open verifies at `Depth::Full`.
+- The restart test met `Evicted` in the read-ahead, before anything was
+  staged. A test now sets the read-ahead to 0 bytes
+  (`copy_read::set_prefetch_limit`) and frees the region of the second
+  source's segment from the encoder, while the first source's rows are
+  staged.
+- The read-ahead is released when the copy's `restarting` returns, on
+  an error too. Before, up to 256 MiB stayed held until the caller's
+  outermost `read_snapshot` ended. One constant, `PREFETCH_BYTES`, now
+  serves both copies.
+- `serialize` of a region file is whole regions, at least one: an empty
+  file of 128 MiB regions serializes to 134,221,824 bytes. Stated on
+  `serialize` and in FORMAT-v6 §11.2, which said both copies were exactly
+  their log.
+- A conversion now drops each stream's caller-index map after its last
+  segment.
+- "at most three times" in FORMAT-v6 §11.2, §11.3 and §R9 now reads
+  "three runs in all".
+
+**Directed tests of the second round and the mutations each was seen red
+under.** Each mutation was run against the tests named, at this round's
+code.
+
+| test | mutation |
+|---|---|
+| `copy_size_tests::row_ops_split_only_into_a_region_file` | `RowOps::add` never splits |
+| `copy_size_tests::live_rows_of_one_stream_over_a_region_are_copied` | `RowOps::add` never splits |
+| `copy_size_tests::caller_rows_of_one_name_over_a_region_are_copied` | `RowOps::add` never splits |
+| `convert::tests::rows_of_one_name_or_stream_over_a_region_convert_to_a_region_file` | `RowOps::add` never splits |
+| `copy_size_tests::a_copy_sizes_commits_beside_an_index_grown_by_documents` | round 1's room (the larger of T and the newest `Index`, plus 64 bytes and 64 KiB); no `Index` in the room |
+| `copy_size_tests::a_copy_sizes_commits_beside_an_index_grown_by_clock_offsets` | the same two |
+| `copy_size_tests::random_sources_and_their_copies_hold_the_same_contents` | `RowOps::add` never splits; no `Index` in the room |
+| `copy_size_tests::random_sources_written_with_failures_and_their_copies_agree` | `RowOps::add` never splits; no `Index` in the room |
+| `copy_size_tests::copy_sources_into_a_region_file_over_a_region_is_refused_with_nothing_written` | `region_commit`'s check against the planned `Index` skipped (the change is written, then the commit refused) |
+| `copy_size_tests::a_segment_that_fit_only_beside_a_small_index_is_not_copied` | the dense copy writes no clock offsets |
+| `copy_size_tests::serialize_of_an_empty_region_file_is_one_region` | `layout_of` returns `Linear` |
+| `copy_tests::copy_sources_into_that_meets_evicted_after_staging_drops_what_it_staged` | `tx.atomic` removed from `copy_sources` |
+| `copy_tests::a_copy_inside_a_callers_snapshot_runs_once` | `restarting` restarts inside a caller's `read_snapshot` |
+| `copy_tests::a_copy_releases_its_read_ahead_when_it_returns` | the release in `restarting` removed |
+| `convert::tests::a_conversion_to_regions_with_changes_and_parts_interrupted_at_any_call_loses_nothing` | step 3's removal of stale copies skipped |
+| `every_test_here_passes_on_region_files` (seen in `tests/follow_onto_v5.rs`) | the child runs only the probe test: "6 tests expected: 1 passed" |
+
+The two random tests write 8 seeds each, of 40 to 160 random operations
+(sources with metadata, segments up to most of a region, live rows,
+caller rows, documents, deletions, clock offsets; the second with
+injected write failures), with small parts on every other seed. Each
+checks a snapshot of a reader, a snapshot of the writer and `serialize`
+against the source, at `Depth::Full`, after writes to each copy, and a
+copy of each copy.
+
+**Counts at the second round's code**, rustc 1.101.0: `cargo test
+--all-features --no-fail-fast`, 1085 passed, 14 ignored, in 63 test
+targets; `cargo test --no-default-features --features archive`, 532
+passed, 2 ignored. The regions sweep `SIM_IN_ORDER=1 SIM_LAYOUT=regions
+run-seeds.sh adversarial 0 1000 4` passes every seed; the linear sweep
+over the same range fails only on seeds 180 and 697. `scripts/fuzz.sh 60
+open_bytes open_path verify writer_open` (nightly, as the script
+defaults) found nothing.
+
+### Third round: row meta, and tests for what survived
+
+Main was merged in (the open's zeroing of a header held in part). Its
+`clear_partial_header` wrote through `LogWriter::file()`, which this
+branch removed; it writes and syncs through the writer's media now. The
+five directed simulation tests main added pass, and fail with the call
+removed from the open.
+
+The review reproduced one blocking finding:
+
+- *A row operation counted only its rows' blobs.* A row also takes meta
+  in its operation, 24 bytes for a caller row (`ts`, blob reference) and
+  36 for a live row (stream id, `ts`, `wall_offset`, blob reference), so
+  many small or empty rows of one name or stream still made one
+  operation larger than a region: 400,000 empty caller rows at 8 MiB
+  regions failed in `snapshot_into`, `serialize` and a v5 conversion ("a
+  commit of 9600088 bytes does not fit a region of 8388608 bytes"),
+  which a linear copy writes. `RowOps::add` now counts each row as its
+  blob and `ROW_META_BYTES`, 36, the most a row takes, so an operation
+  is at most 256 KiB besides the operation's header and name, or one
+  row. Round 2's "every 256 KiB of
+  blobs" above is the old rule. The other ops a dense copy writes are
+  sized by `op_lens`, meta included, one op at a time, so no other size
+  was computed from blobs alone.
+
+Also fixed or stated:
+
+- The copy limit names a segment, document or row that filled most of a
+  region, and a large metadata map among what grows the copy's `Index`
+  (§R9, `snapshot_into`, the CHANGELOG).
+- A v4 or v5 file with a blob over a region is refused by a region
+  writer and left unchanged; a larger `region_bytes` converts it
+  (`open_with_layout`, the CHANGELOG).
+- `copy_sources_into*` say that the encoder and the spec's filters can
+  be called again, in up to three runs; the CHANGELOG says each blob
+  read ahead is released when the copy uses it, the rest when it returns.
+- A copy of a linear source no longer collects its blob references,
+  caller-row records included, for a read-ahead that reads none.
+- A reopen no longer clears the read-ahead: `restarting` reopens only
+  after its `read_snapshot` returned, which released it.
+- `tests/resume_copy.rs` and `tests/resume_kill.rs` are rerun on region
+  files. In `resume_copy`, a tick dropped after retries is reported in
+  each layout's words ("dropped a write"; "the writer stopped after
+  repeated failed writes"), and the test expects the one of the layout
+  it runs on.
+
+**Directed tests of the third round and the mutations each was seen red
+under**, at this round's code.
+
+| test | mutation |
+|---|---|
+| `copy_size_tests::empty_caller_rows_whose_meta_exceeds_a_region_are_copied` | `RowOps::add` counts blobs only |
+| `copy_size_tests::one_byte_caller_rows_whose_meta_exceeds_a_region_are_copied` | the same |
+| `copy_size_tests::one_byte_live_rows_whose_meta_exceeds_a_region_are_copied` | the same |
+| `copy_size_tests::a_v5_file_of_empty_caller_rows_whose_meta_exceeds_a_region_converts` | the same |
+| `copy_size_tests::row_ops_split_only_into_a_region_file` (an empty-row case added) | the same |
+| `tests/regions_open.rs` `copies_of_empty_caller_rows_whose_meta_exceeds_a_region` | the same |
+| `copy_size_tests::small_operations_fill_a_region_to_the_brim` | the marker left out of `region_room`; out of `region_batch_room`; `INDEX_SLACK` left out of `region_batch_room` |
+| `copy_tests::a_copy_reads_every_blob_ahead_oldest_region_first` | the read-ahead not sorted; documents not read ahead |
+| `copy_tests::the_read_ahead_answers_only_the_reference_it_read` | `take_prefetched` ignores the reference |
+| `convert::tests::a_small_v5_file_converts_to_one_whole_region` | `create_on_as` does not extend the file to region 0 |
+| `convert::tests::a_large_v5_file_converts_to_a_dense_region_file` (one commit in each head region added) | the conversion's batch sized to `region_room` |
+| `convert::tests::a_v5_segment_over_a_region_is_refused_and_converts_at_a_larger_region` | the refused copy not removed |
+| `writer::memory_media_tests::memory_media_zero_what_was_written` | in memory, `write_zeros` does not write zeros |
+| `every_test_here_passes_on_region_files` in `tests/resume_copy.rs` | the test expects the linear message on both layouts |
+
+The read-ahead test puts a document in the oldest region, the second
+source's segment in the next, and the first source's segment, live row
+and caller row in the newest, so the catalog's order is not the order of
+`seq`. The region-0 test converts at 64 MiB regions: at 4 MiB or 16 MiB,
+the conversion's commits write zeros ahead (§R7.5, 8 MiB each) to the
+region's end, and the file is whole without the extension. Two of the
+reviewer's mutations were tested at their own level, and their code
+stays: `take_prefetched`'s reference check, and in-memory zeros, which
+matter only for zeros over bytes written before, which a dense copy into
+memory never writes. (This round said the reference check mattered only
+for a damaged file. It matters on a sound one: an empty blob and the
+blob after it have one offset, so the offset alone does not name a blob.
+The fourth round below tests it on such a file.) The reopen's clear did nothing, and is
+gone.
+
+The new row-meta tests use a lighter check than `check_copies`: both
+copies, their contents against the source's, `region_bytes`, and a
+writer open, without `verify` or a copy of each copy, since a source of
+200,000 rows makes those the bulk of the run.
+
+**Counts at the third round's code**, rustc 1.101.0: `cargo test
+--all-features --no-fail-fast`, 1104 passed, 14 ignored, in 63 test
+targets; `cargo test --no-default-features --features archive`, 540
+passed, 2 ignored. `SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh
+adversarial 0 1000 4` exits 0: of the 1000 seeds, 977 wrote a part, 44
+rewrote one, 799 stopped naming a part all of whose entries had died,
+and 581 freed a cold region, as at main's code, since the writer did not
+change. The linear sweep over the same range fails only on seeds 180 and
+697. `scripts/fuzz.sh 60 open_bytes open_path verify writer_open`
+(nightly, as the script defaults) found nothing.
+
+**Not built.** Shipping to object storage (§R10 from its second
+paragraph), and the cleaner. The background `Writer` still has no layout
+option outside the test variable.
+
+### Fourth round: main's cleaning operations, and rows beside a large `Index`
+
+Main was merged in (Step 5a, the cleaning operations). `put_op` takes the
+region file's space now; `op_lens` passes none, since a copy never writes
+a `MoveBlobs`. The cleaning calls wrote through `LogWriter::file()`, which
+this branch removed; they write and sync through the writer's media.
+`copies_of_a_cleaned_file_hold_the_contents_of_the_uncleaned_one` copies a
+file whose segments were moved to cold regions and whose caller rows and
+documents were carried, three rounds of each with a region change
+between: `snapshot_into`, `serialize`, and `copy_sources_into` into both
+layouts hold the contents the file had before.
+
+Two defects were found in the merged code:
+
+- *A row operation was up to 256 KiB whatever room the head region had
+  left.* So `snapshot_into`, `serialize` and a conversion refused rows
+  that each fit, beside an `Index` grown near a region less 256 KiB:
+  600 rows of 1,000 bytes after 250,000 clock offsets at 4 MiB regions
+  gave, in `snapshot_into`, "a commit of 262192 bytes does not fit a
+  region of 4194304 bytes less the next Index" for live rows, and "a
+  commit of 259160 bytes …" for caller rows, as a v5 conversion of the
+  same offsets and caller rows did; and caller rows under a name of 2 MiB less
+  50 KiB, which the `Index` and the operation each hold, gave, in
+  `snapshot_into`, "a commit
+  of 2305112 bytes does not fit a region of 4194304 bytes less the
+  region change's Index of 2046376 bytes". Both batchers (`dense.rs`,
+  `convert/mod.rs`) now halve a live-row or caller-row operation of more
+  than one row whose commit alone does not fit the room, and push each
+  half again. Each half has fewer rows, so halving ends; an operation of
+  one row is pushed as it is, and the writer refuses it as before, with
+  no file left. The decision to halve rather than to document a limit:
+  the rows each fit, and the source took them.
+- *The read-ahead passed over the blob after an empty one.* It keeps one
+  blob for each offset, and an empty blob has the offset of the blob
+  after it, so when the empty one sorted first the other was not read
+  ahead (its own read then read it). `prefetch` passes over empty
+  blobs. For the same reason the reference check of `take_prefetched`
+  matters on a sound file: an empty caller row and the segment after it
+  in one commit have one offset. The third round said it mattered only
+  for a damaged file; that text is corrected above and in
+  `copy_tests.rs`.
+
+Text corrected: which copies write rows in operations of at most
+256 KiB (`snapshot_into`, `serialize`, a conversion; `copy_sources_into*`
+stage a stream's or a name's rows as one operation), in the CHANGELOG and
+§R9; that on a reader of a region file each run of `copy_sources_into*`
+also calls the filters before it copies anything, for the read-ahead; that what a copy refuses is
+one row, a caller row with its name, since several rows are split; the
+doc of `Archive::prefetched`, which said a reopen empties it; and the
+module doc of the region writer, which said cleaning was absent.
+
+**Directed tests of the fourth round and what each was seen red under.**
+
+| test | red under |
+|---|---|
+| `copy_tests::copies_of_a_cleaned_file_hold_the_contents_of_the_uncleaned_one` | a `CarryCallerRows` whose run the catalog does not add (red at "the source itself") |
+| `copy_size_tests::small_live_rows_beside_a_large_index_are_copied` | the batchers without halving ("a commit of 262192 bytes does not fit …") |
+| `copy_size_tests::small_caller_rows_beside_a_large_index_are_copied` | the same ("a commit of 259160 bytes …") |
+| `copy_size_tests::caller_rows_under_a_long_name_are_copied` | the same ("a commit of 2305112 bytes …") |
+| `copy_size_tests::a_v5_file_of_small_rows_beside_a_large_index_converts` | the conversion's batcher without halving ("a commit of 259160 bytes …") |
+| `copy_size_tests::a_row_that_fit_only_beside_a_small_index_is_not_copied` | `snapshot_into` not removing its temporary file on an error |
+| `copy_tests::the_read_ahead_holds_the_blob_after_an_empty_one` | `prefetch` without the empty-blob skip |
+| `copy_tests::the_read_ahead_tells_an_empty_blob_from_the_blob_after_it` | `take_prefetched` ignores the reference |
+| `copy_tests::a_copy_meets_a_freed_region_at_each_blob_it_reads` | `ATTEMPTS` of 1 ("changed under the read") |
+| `convert::tests::a_conversion_to_regions_torn_or_on_a_dead_medium_at_any_call_loses_nothing` | step 3 removing no stale copy (61 files left, not 1) |
+
+The last two cover a blob evicted after each of the seven blobs a copy
+reads, with a read-ahead of one blob and of all, each of three regions
+freed (more than ten restarts over the 42 cases); and an
+in-place conversion that changes region and writes parts, crashed at
+each call with the write torn after 1 or 100,000 bytes, and with the
+medium failing from each call on. The conversion crash test that was
+there (a crash with nothing written, and one failure, at each call) now
+shares its body.
+
+Main was merged in again (comments, spec sentences and simulation tests
+of the region writer; no code this branch changed). §R3, §R6.2 to §R6.4
+and §R9 were read against each other after the merge, and no sentence on
+copies contradicts another. Each mutation in the table above was applied
+alone to the merged code and turned its tests red with the message the
+table gives.
+
+**Counts at the fourth round's code, after the merge**, rustc 1.101.0:
+`cargo test --all-features --no-fail-fast`, 1171 passed, 17 ignored, in
+63 test targets, main's cleaning and rule tests among them; `cargo test
+--no-default-features --features archive`, 567 passed, 2 ignored. The
+four clippy sets, the docs build and `scripts/check-wasm.sh` are clean.
+`SIM_IN_ORDER=1 SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4`
+exits 0: of the 1000 seeds, 368 committed a `MoveBlobs` (492 commits),
+306 a `CarryCallerRows` (369) and 137 a `CarryDocument` (165); 989 wrote
+a part, 71 rewrote one, 839 stopped naming a part all of whose entries
+had died, and 640 freed a cold region, the counts of Step 5a's second
+round, since the writer's calls did not change. The linear sweep over
+the same range fails only on seeds 180 and 697. In a release build,
+`random_work_with_verify_after_every_end` passes seeds 301..401 (90
+seeds committed a `MoveBlobs`, 82 a `CarryCallerRows`, 54 a
+`CarryDocument`), and `random_cleaning_with_readers` passes seeds 1..101
+(5890 moves, 2996 caller carries and 1853 document carries returned;
+244 held views read as evicted; 3 synced reads met the lost-marker
+defect of Step 5a). `scripts/fuzz.sh 60 open_bytes open_path verify
+writer_open` (nightly, as the script defaults) found nothing.
+
+### Fifth round: sentences that overstated the code
+
+A review of the fourth round found no data loss, wrong contents or
+crash-safety hole, and no code changed in this round. It found these
+sentences false or incomplete, now corrected:
+
+- The CHANGELOG said a copy writes fewer rows in an operation "when the
+  head region has less room". `push_region` halves an operation only
+  when it fits neither the head region nor an empty region beside the
+  planned `Index`; when only the head region is short, the writer
+  changes region and the operation stays whole. It now says so.
+- The CHANGELOG and §R9 counted each row of an operation of at most
+  256 KiB with 36 bytes of meta, and left out the name a caller-row
+  operation holds. Both now say the name is not counted.
+- The rustdoc of `copy_sources_into` and `copy_sources_into_as_copies`,
+  and the fourth round above, said the filters run twice in each run on
+  a region source. The counts for one source with one stream were 1 and
+  2 calls (source filter, stream filter) on a linear file, 2 and 3 on a
+  reader of a region file, and 1 and 2 on a writing handle of a region
+  file. They now say that a reader of a region file calls the filters
+  once more in each run, to choose the blobs it reads ahead.
+- §R9, the rustdoc of `snapshot_into` and the CHANGELOG gave one cause
+  for a copy refused where its source was not. Each caller-row
+  operation of the copy adds an entry to the `Index`, so many small
+  caller rows can also be refused when the `Index` leaves a few KiB of
+  a region: the review's case, 1,200 caller rows of 500 bytes written
+  in one operation and the `Index` then grown, copies with 16 KiB of
+  room left and is refused with 8 KiB.
+- The doc of `region_batch_room` said the plan runs at most once per
+  region change. It runs once for each commit whose first operation
+  does not fit the head region, and once more for each time that
+  operation is halved.
+
+Two tests passed under a mutation and are tightened:
+
+| test | red under | message |
+|---|---|---|
+| `small_caller_rows_beside_a_large_index_are_copied`, its rows now sharing a `ts` | `push_region` pushing the second half before the first | "the copy's contents differ" |
+| `a_copy_reads_every_blob_ahead_oldest_region_first`, source a's segment now with a caller index, 6 reads | `copy_refs` not adding a segment's caller index | "every blob read ahead: [1, 2, 3, 3, 3]", left 5, right 6 |
+
+Main had not moved since the fourth round's merge.

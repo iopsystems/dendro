@@ -32,6 +32,7 @@ use super::v6::writer::LogWriter;
 use super::{SegmentMeta, WalRow};
 use crate::error::{Error, Result};
 
+mod copy_read;
 mod dense;
 mod documents;
 #[cfg(any(test, feature = "test-support"))]
@@ -1382,6 +1383,12 @@ pub struct Archive {
     /// refresh that is not pinned, and `true` from the open of a converted
     /// path.
     refused: Cell<bool>,
+    /// Blobs a copy read ahead, oldest region `seq` first, in the view
+    /// pinned by the `read_snapshot` it runs in (FORMAT-v6-regions §R9), by
+    /// offset: a read of the same reference returns these bytes once.
+    /// Emptied when the copy's `restarting` returns and when the outermost
+    /// `read_snapshot` returns.
+    prefetched: RefCell<BTreeMap<u64, (Ref, Vec<u8>)>>,
 }
 
 impl std::fmt::Debug for Archive {
@@ -1433,6 +1440,7 @@ impl Archive {
             synced: RefCell::new(None),
             converted_from: None,
             refused: Cell::new(false),
+            prefetched: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -2145,6 +2153,9 @@ impl Archive {
     /// a read past the end of the file is a mismatch (the range was
     /// truncated away).
     fn read_blob(&self, r: Ref) -> Result<std::result::Result<Vec<u8>, Mismatch>> {
+        if let Some(bytes) = self.take_prefetched(r) {
+            return Ok(Ok(bytes));
+        }
         let state = self.state.borrow();
         match read_ref(&state.bytes(), r) {
             Ok(v) => Ok(v),
@@ -2344,14 +2355,18 @@ impl Archive {
     /// costs memory only.
     pub fn read_snapshot<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         self.refresh()?;
-        struct Unpin<'a>(&'a Cell<u32>);
+        struct Unpin<'a>(&'a Archive);
         impl Drop for Unpin<'_> {
             fn drop(&mut self) {
-                self.0.set(self.0.get() - 1);
+                let pinned = &self.0.pinned;
+                pinned.set(pinned.get() - 1);
+                if pinned.get() == 0 {
+                    self.0.prefetched.borrow_mut().clear();
+                }
             }
         }
         self.pinned.set(self.pinned.get() + 1);
-        let _unpin = Unpin(&self.pinned);
+        let _unpin = Unpin(self);
         f(self)
     }
 
@@ -2519,13 +2534,40 @@ impl Archive {
     /// §11.2). Written under a temporary name and renamed without replacing.
     /// The copy has a new `file_uuid` and a new `lineage_uuid`.
     ///
-    /// Runs beside a writer without pausing it.
+    /// The copy of a file in the regions layout is in the regions layout,
+    /// with the same `region_bytes` (FORMAT-v6-regions §R9): rows, then
+    /// segments in order of `last_ts`, then documents, each commit as long
+    /// as the head region it starts in has room for, with an `Index` at
+    /// each region start and before `Closed`. A reader of such a file reads
+    /// the blobs ahead of the writes, oldest region first, up to 256 MiB.
+    /// Such a copy is at least one whole region long.
+    ///
+    /// A copy of a region file can fail where the source did not: the copy
+    /// writes rows, caller rows and clock offsets before the segments, so a
+    /// segment is written beside an `Index` that holds all of them. A
+    /// segment, a document or one row (a caller row with its name) that
+    /// filled most of a region beside a small `Index` in the source does
+    /// not fit once entries that stay in the `Index`, such as clock offsets
+    /// or a large metadata map, have grown it; the copy is then refused,
+    /// and writes no file. Several rows that do not fit together are
+    /// written in smaller operations. Each caller-row operation of the
+    /// copy adds an entry to the `Index`, so many small caller rows can
+    /// also be refused when the `Index` leaves only a few KiB of a region.
+    ///
+    /// Runs beside a writer without pausing it. When a blob it needs is
+    /// gone under it ([`Error::Evicted`]), it opens the file again and
+    /// starts again, three runs in all, then returns that error; inside a
+    /// [`read_snapshot`](Self::read_snapshot) it runs once, since opening
+    /// again would move the caller's view.
     pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
         dense::snapshot_into(self, dest)
     }
 
     /// The bytes [`snapshot_into`](Self::snapshot_into) writes, in memory.
-    /// [`open_bytes`](Self::open_bytes) reads them.
+    /// [`open_bytes`](Self::open_bytes) reads them. Of a linear file, that
+    /// is exactly its log. Of a region file, it is whole regions: at least
+    /// one, so an empty file of 128 MiB regions serializes to 128 MiB and
+    /// 4 KiB. It fails where `snapshot_into` does.
     pub fn serialize(&self) -> Result<Vec<u8>> {
         dense::serialize(self)
     }
@@ -3114,6 +3156,10 @@ fn names_superseded(f: &Handle, path: &Path) -> bool {
     cfg!(unix) && sys::is_file_at(f, path).is_ok_and(|same| same)
 }
 
+#[cfg(test)]
+mod copy_size_tests;
+#[cfg(test)]
+pub(super) mod copy_tests;
 #[cfg(test)]
 mod cut_open_tests;
 #[cfg(all(test, feature = "write"))]

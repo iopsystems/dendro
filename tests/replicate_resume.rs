@@ -2723,3 +2723,23 @@ fn a_row_below_a_deleted_newest_segment_is_live_and_not_shipped() {
     assert_eq!(readable(&o)["s"], [1, 2, 3, 4, 5, 7]);
     assert!(!readable(&c)["s"].contains(&7), "{:?}", readable(&c));
 }
+
+#[path = "support/region_files.rs"]
+mod region_files;
+
+/// Every test in this file again, on region files: the replication stream
+/// does not depend on the layout, and the publisher reads a region file
+/// through its synced view (FORMAT-v6-regions §R10, §R8).
+#[test]
+fn every_test_here_passes_on_region_files() {
+    region_files::rerun_on_region_files(
+        "every_test_here_passes_on_region_files",
+        &[
+            "an_interval_larger_than_a_frame_arrives_whole_on_version_2",
+            "an_oversized_row_on_an_unshipped_stream_is_cleared_by_sealing_it",
+            "an_oversized_row_on_a_shipped_stream_is_cleared_by_sealing_it",
+            "an_oversized_row_the_encoder_refuses_to_seal_stays_live",
+            "a_segment_above_the_frame_limit_is_adopted_whole",
+        ],
+    );
+}

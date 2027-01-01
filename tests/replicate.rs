@@ -1848,3 +1848,19 @@ fn an_offset_recorded_again_after_retention_removed_it_ships() {
     drop(w);
     archive.join().unwrap();
 }
+
+#[cfg(feature = "test-support")]
+#[path = "support/region_files.rs"]
+mod region_files;
+
+/// Every test in this file again, on region files: the replication stream
+/// does not depend on the layout, and the publisher reads a region file
+/// through its synced view (FORMAT-v6-regions §R10, §R8).
+#[cfg(feature = "test-support")]
+#[test]
+fn every_test_here_passes_on_region_files() {
+    region_files::rerun_on_region_files(
+        "every_test_here_passes_on_region_files",
+        &["an_interval_larger_than_a_frame_is_split_and_every_row_arrives"],
+    );
+}

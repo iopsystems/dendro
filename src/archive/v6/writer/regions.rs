@@ -14,8 +14,14 @@
 //! region's log names, by an inline reference or a part, stays in use
 //! until the next region change (§R7.2, the `Index` hold).
 //!
-//! Absent: cleaning, freeing a head region whose live count falls to 0
-//! while the writer runs, copies and conversion. A region change whose
+//! The writer writes through [`Media`], so a region file can be built in
+//! memory too (`serialize`, FORMAT-v6-regions §R9). A dense copy sizes its
+//! commits to the head region's room ([`LogWriter::region_batch_room`]), so
+//! that head regions fill in order.
+//!
+//! Absent: a cleaner that chooses regions (`clean.rs` holds the operations
+//! it writes), and freeing a head region whose live count falls to 0
+//! while the writer runs. A region change whose
 //! `Index`, with what can move in parts moved, does not fit an empty
 //! region is refused before its header is written, on every attempt:
 //! commits that fit the head region are still written, and once one does
@@ -44,7 +50,7 @@ use crate::archive::v6::region::{
     RegionsSection, Role, Slot, Space, FIRST_REGION, HEADER_BLOCK,
 };
 use crate::archive::v6::space;
-use crate::archive::v6::sys::{self, Durability, Handle, SpaceCall};
+use crate::archive::v6::sys::{self, Durability, SpaceCall};
 use crate::error::{Error, Result};
 
 mod clean;
@@ -651,6 +657,70 @@ enum Rule {
     NotChecking,
 }
 
+/// The length of a commit record whose meta is `meta` bytes and whose
+/// body is `body` bytes; `u64::MAX` when it cannot be framed.
+pub(crate) fn commit_record_len(meta: u64, body: u64) -> u64 {
+    u32::try_from(meta)
+        .ok()
+        .and_then(|meta| Layout::of(meta, body))
+        .map_or(u64::MAX, |l| l.record_len)
+}
+
+/// The most bytes one live-row or caller-row operation of a dense copy
+/// into a region file holds, each row counted as its blob and
+/// [`ROW_META_BYTES`], unless one row is larger (§R9): an operation is not
+/// split between commits, and a commit fits one region.
+pub(crate) const ROW_OP_BYTES: usize = 256 << 10;
+
+/// The bytes a row takes in its operation's meta, at most: a live row's
+/// stream id, `ts`, `wall_offset` and blob reference (a caller row's `ts`
+/// and blob reference are 24). Without them, rows with small or empty
+/// blobs would make an operation of any length.
+pub(crate) const ROW_META_BYTES: usize = 4 + 8 + 8 + 16;
+
+/// The rows of a dense copy, grouped into the row operations that hold
+/// them: into a region file, at most [`ROW_OP_BYTES`] each, counted as
+/// [`ROW_OP_BYTES`] says, unless one row is larger; into a linear file,
+/// all in one.
+pub(crate) struct RowOps<R> {
+    regions: bool,
+    rows: Vec<R>,
+    bytes: usize,
+}
+
+impl<R> RowOps<R> {
+    pub(crate) fn new(regions: bool) -> Self {
+        RowOps {
+            regions,
+            rows: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Add a row of `len` blob bytes. Returns the operation's rows and
+    /// their blob bytes when the row starts a new operation.
+    pub(crate) fn add(&mut self, row: R, len: usize) -> Option<(Vec<R>, usize)> {
+        let with_meta = self.bytes + len + (self.rows.len() + 1) * ROW_META_BYTES;
+        let full = self.regions && !self.rows.is_empty() && with_meta > ROW_OP_BYTES;
+        let out = full.then(|| self.take());
+        self.rows.push(row);
+        self.bytes += len;
+        out
+    }
+
+    /// The last operation's rows and their blob bytes, if any.
+    pub(crate) fn finish(mut self) -> Option<(Vec<R>, usize)> {
+        (!self.rows.is_empty()).then(|| self.take())
+    }
+
+    fn take(&mut self) -> (Vec<R>, usize) {
+        (
+            std::mem::take(&mut self.rows),
+            std::mem::take(&mut self.bytes),
+        )
+    }
+}
+
 /// The refusal of an `Index` of `len` bytes that does not fit an empty
 /// region of `region_bytes` beside a marker (§R2.1, §R3.1).
 fn index_too_large(len: u64, region_bytes: u64) -> Error {
@@ -892,13 +962,6 @@ impl LogWriter {
 
     fn rg_mut(&mut self) -> &mut Regions {
         self.regions.as_deref_mut().expect("a region file's writer")
-    }
-
-    fn file(&self) -> &Handle {
-        match &self.media {
-            Media::File(f) => f,
-            Media::Memory(_) => unreachable!("a region file is on a file"),
-        }
     }
 
     /// The regions of a region file's writer, through which its catalog's
@@ -1183,7 +1246,48 @@ impl LogWriter {
     /// `space_stats().block_size` on a region file: the filesystem block
     /// its punches round to (§R7.3).
     pub(crate) fn region_block_size(&self) -> u64 {
-        sys::block_size(self.file())
+        self.media.block_size()
+    }
+
+    /// For a dense copy, which fills head regions in order (§R9): the
+    /// longest commit record that the head region takes now, beside a
+    /// marker. `None` for a linear file.
+    pub(crate) fn region_room(&self) -> Option<u64> {
+        let r = self.regions.as_deref()?;
+        Some(if r.pending.is_some() || r.stopped.is_some() {
+            0
+        } else {
+            r.head_end()
+                .saturating_sub(self.end_file())
+                .saturating_sub(MARKER_LEN)
+        })
+    }
+
+    /// For a dense copy: the longest record of a commit whose first
+    /// operation adds `meta` bytes of meta and `body` bytes of body (its
+    /// [`op_lens`](crate::archive::v6::ops::op_lens)). When that operation
+    /// alone fits the head region ([`region_room`](Self::region_room)),
+    /// the head region's room. Else the writer changes region before the
+    /// commit, and the room is an empty region's beside the change's
+    /// `Index`: the `Index` of the catalog as it is now, as planned with
+    /// its parts, plus [`INDEX_SLACK`], as
+    /// [`region_commit`](Self::region_commit) measures it. The plan runs
+    /// only then: once for each commit whose first operation does not fit
+    /// the head region, and once more for each time that operation is
+    /// halved. `None` for a linear file.
+    pub(crate) fn region_batch_room(&self, meta: u64, body: u64) -> Option<u64> {
+        let now = self.region_room()?;
+        if commit_record_len(4 + meta, body) <= now {
+            return Some(now);
+        }
+        let r = self.rg();
+        let index = r.plan(&self.catalog).len.saturating_add(INDEX_SLACK);
+        Some(
+            (r.region_bytes - HEADER_BLOCK)
+                .saturating_sub(index)
+                .saturating_sub(MARKER_LEN)
+                .max(now),
+        )
     }
 
     /// The file offset of the end of the log.
@@ -1341,9 +1445,9 @@ impl LogWriter {
             record.len(),
             self.rg().head_end()
         );
-        sys::write_at(self.file(), &self.faults, record, at)?;
+        self.media.write_at(&self.faults, record, at)?;
         self.zeros_ahead(at + record.len() as u64);
-        sys::sync(self.file(), &self.faults, how)
+        self.media.sync(&self.faults, how)
     }
 
     /// §R7.5: when the log ends within [`ZEROS_AHEAD`] of the zeros written
@@ -1361,7 +1465,7 @@ impl LogWriter {
         if from >= to {
             return;
         }
-        match sys::write_zeros(self.file(), &self.faults, from, to) {
+        match self.media.write_zeros(&self.faults, from, to) {
             Ok(()) => self.rg_mut().zeros_to = to,
             Err(e) => {
                 if is_enospc(&e) {
@@ -1421,7 +1525,7 @@ impl LogWriter {
             &body,
         );
         let at = self.end_file();
-        if let Err(e) = sys::write_at(self.file(), &self.faults, &record, at) {
+        if let Err(e) = self.media.write_at(&self.faults, &record, at) {
             self.leave_after_failure(&e);
             return Err(io(&self.path, "append to")(e));
         }
@@ -1584,14 +1688,14 @@ impl LogWriter {
         if self.rg().enospc {
             return;
         }
-        let block = sys::block_size(self.file());
+        let block = self.media.block_size();
         for (lo, hi) in punches {
             let lo = lo.div_ceil(block) * block;
             let hi = hi / block * block;
             if hi <= lo {
                 continue;
             }
-            if sys::punch(self.file(), &self.faults, lo, hi - lo) != SpaceCall::Done {
+            if self.media.punch(&self.faults, lo, hi - lo) != SpaceCall::Done {
                 self.rg_mut().punch_failed += 1;
             }
         }
@@ -1599,7 +1703,7 @@ impl LogWriter {
 
     /// §7's full sync of the file. A failure is [`Self::file_sync_failed`].
     fn full_sync(&mut self) -> std::io::Result<()> {
-        if let Err(e) = sys::sync(self.file(), &self.faults, Durability::Full) {
+        if let Err(e) = self.media.sync(&self.faults, Durability::Full) {
             self.file_sync_failed(&e);
             return Err(e);
         }
@@ -1642,7 +1746,7 @@ impl LogWriter {
     /// file's end.
     fn read_slot(&self, p: u32) -> Option<Slot> {
         let r = self.rg();
-        match region::read_slot(self.file(), p, r.region_bytes, &r.file_uuid) {
+        match region::read_slot(&self.media, p, r.region_bytes, &r.file_uuid) {
             Ok(Ok(s)) => Some(s),
             // A role a later layout wrote is not taken.
             Ok(Err(_)) => Some(Slot::Header(RegionHeader {
@@ -1865,7 +1969,7 @@ impl LogWriter {
             }
         };
         if len < start + region_bytes {
-            if let Err(e) = sys::grow_to(self.file(), &self.faults, start + region_bytes) {
+            if let Err(e) = self.media.grow_to(&self.faults, start + region_bytes) {
                 undo(self, false);
                 if is_enospc(&e) {
                     self.rg_mut().enospc = true;
@@ -1883,8 +1987,10 @@ impl LogWriter {
         }
         self.rg_mut().high_head_seq = h.seq;
         self.rg_mut().free.remove(&p);
-        let written = sys::write_at(self.file(), &self.faults, &h.encode_block(), start)
-            .and_then(|()| sys::sync(self.file(), &self.faults, Durability::Commit));
+        let written = self
+            .media
+            .write_at(&self.faults, &h.encode_block(), start)
+            .and_then(|()| self.media.sync(&self.faults, Durability::Commit));
         trace(|| format!("header p{p} seq {} prev {prev:?}: {written:?}", h.seq));
         if let Err(e) = written {
             // §R6.3: the position is held until the change completes, and
@@ -1919,20 +2025,23 @@ impl LogWriter {
         let index_at = self.rg().start(p) + HEADER_BLOCK;
         let end = index_at + record.len() as u64;
         let mut zeros_to = end;
-        let written = sys::write_at(self.file(), &self.faults, &record, index_at).and_then(|()| {
-            // Zeros ahead in the new region (§R7.5), before the sync. A
-            // failure does not fail the change, as in `zeros_ahead`: the
-            // zeros start at the `Index`'s end, and the first commit that
-            // needs them writes them again.
-            let r = self.rg();
-            let to = (end + ZEROS_AHEAD).min(r.start(p) + r.region_bytes);
-            match sys::write_zeros(self.file(), &self.faults, end, to) {
-                Ok(()) => zeros_to = to,
-                Err(e) if is_enospc(&e) => self.rg_mut().enospc = true,
-                Err(_) => {}
-            }
-            sys::sync(self.file(), &self.faults, Durability::Commit)
-        });
+        let written = self
+            .media
+            .write_at(&self.faults, &record, index_at)
+            .and_then(|()| {
+                // Zeros ahead in the new region (§R7.5), before the sync. A
+                // failure does not fail the change, as in `zeros_ahead`: the
+                // zeros start at the `Index`'s end, and the first commit that
+                // needs them writes them again.
+                let r = self.rg();
+                let to = (end + ZEROS_AHEAD).min(r.start(p) + r.region_bytes);
+                match self.media.write_zeros(&self.faults, end, to) {
+                    Ok(()) => zeros_to = to,
+                    Err(e) if is_enospc(&e) => self.rg_mut().enospc = true,
+                    Err(_) => {}
+                }
+                self.media.sync(&self.faults, Durability::Commit)
+            });
         trace(|| format!("index p{p} seq {}: {written:?}", h.seq));
         if let Err(e) = written {
             let r = self.rg_mut();
@@ -2064,7 +2173,7 @@ impl LogWriter {
             r.held.remove(&p);
             r.free.insert(p, false);
             let start = r.start(p);
-            match sys::write_at(self.file(), &self.faults, &t.encode_block(), start) {
+            match self.media.write_at(&self.faults, &t.encode_block(), start) {
                 Ok(()) => written.push(p),
                 Err(e) => {
                     if is_enospc(&e) {
@@ -2324,8 +2433,8 @@ impl LogWriter {
         }
         let n = (len - start).min(HEADER_BLOCK) as usize;
         trace(|| format!("open: zero the partly held header block at {start}, {n} bytes"));
-        sys::write_at(self.file(), &self.faults, &vec![0u8; n], start)?;
-        sys::sync(self.file(), &self.faults, Durability::Full)
+        self.media.write_at(&self.faults, &vec![0u8; n], start)?;
+        self.media.sync(&self.faults, Durability::Full)
     }
 
     /// Open a region file for writing once its lock is held (§R6.4).
@@ -2801,8 +2910,8 @@ impl LogWriter {
         if at != self.end {
             return Err(changed(at));
         }
-        sys::write_at(self.file(), &self.faults, &buf, lo)?;
-        sys::sync(self.file(), &self.faults, Durability::Commit)
+        self.media.write_at(&self.faults, &buf, lo)?;
+        self.media.sync(&self.faults, Durability::Commit)
     }
 }
 

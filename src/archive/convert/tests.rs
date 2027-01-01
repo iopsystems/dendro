@@ -641,16 +641,373 @@ fn step_3_removes_unlocked_stale_copies_and_keeps_a_locked_one() {
     drop(lock);
 }
 
-/// A writer opened with the regions layout does not convert a v5 file: it
-/// refuses it as a layout it does not write, and leaves it as it was.
+/// A writer opened with the regions layout converts a v5 file in place to
+/// a region file (FORMAT-v6-regions §R9) with the file's contents, which
+/// verifies, and which a linear writer then refuses.
 #[test]
-fn a_regions_writer_refuses_a_v5_file_and_leaves_it() {
+fn a_regions_writer_converts_a_v5_file_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v5.dendro");
     v5_file(&path);
-    let before = std::fs::read(&path).unwrap();
-    let e = ArchiveMut::open_with_layout(&path, crate::archive::Layout::regions()).unwrap_err();
+    let want = contents_v5(&path);
+    let layout = crate::archive::Layout::regions();
+    drop(ArchiveMut::open_with_layout(&path, layout).unwrap());
+    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 6 });
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(db.converted_from(), None);
+    assert_eq!(contents!(&db), want);
+    assert_eq!(db.document_history("view", "main").unwrap().len(), 2);
+    let rep = db.verify(crate::archive::Depth::Full).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+    drop(db);
+    assert_eq!(
+        crate::archive::store::copy_tests::region_bytes_of(&path),
+        Some(8 << 20)
+    );
+    let e = ArchiveMut::open(&path).unwrap_err();
     assert!(matches!(e, Error::UnsupportedFeature { .. }), "{e:?}");
-    assert!(e.to_string().contains("Layout::Linear"), "{e}");
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(ArchiveMut::open_with_layout(&path, layout).unwrap());
+    assert_eq!(contents!(&Archive::open(&path).unwrap()), want);
+    // Only the archive is left in the directory.
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("v5.dendro")]);
+}
+
+/// A v5 file large enough to fill several regions converts to a dense
+/// region file (FORMAT-v6-regions §R9): head regions filled in order,
+/// rows first, segments in order of `last_ts`, documents last, an `Index`
+/// at each region start and before `Closed`, none over T, with parts, and
+/// one commit in each head region.
+#[test]
+fn a_large_v5_file_converts_to_a_dense_region_file() {
+    use crate::archive::store::copy_tests::{check_dense, head_logs, regions, small_parts, S};
+    use crate::archive::v6::record::Kind;
+    let _p = small_parts();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    {
+        let mut db = sqlite::ArchiveMut::create(&path).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            let mut m = meta(&format!("s{n}"));
+            for i in 0..40 {
+                m.metadata.insert(
+                    format!("key{i:02}"),
+                    format!("value {n} {i} {}", "x".repeat(40)),
+                );
+            }
+            ids.push(db.insert_source(&m).unwrap());
+        }
+        for seq in 0..40u64 {
+            for (n, &id) in ids.iter().enumerate() {
+                for (k, stream) in ["cpu", "net"].into_iter().enumerate() {
+                    let first = seq as i64 * 10 + k as i64 * 3;
+                    db.insert_segment_with_index(
+                        id,
+                        stream,
+                        seq,
+                        &SegmentMeta {
+                            rows: 2,
+                            first_ts: first,
+                            last_ts: first + 2,
+                        },
+                        &vec![(seq as usize + n * 7 + k) as u8; 48 << 10],
+                        (seq % 2 == 0).then_some(&b"index"[..]),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for &id in &ids {
+            db.insert_wal_rows(id, &[row("cpu", 1000), row("net", 1001)])
+                .unwrap();
+        }
+        db.put_document("view", "main", "v/1", "{\"x\":1}").unwrap();
+    }
+    let want = rows_of_v5(&path);
+    drop(ArchiveMut::open_with_layout(&path, regions()).unwrap());
+    assert_eq!(
+        crate::archive::store::copy_tests::region_bytes_of(&path),
+        Some(S)
+    );
+    check_dense(&path);
+    // A commit that starts a region is sized to the region's room, not to
+    // the room left in the region before: each head region holds one.
+    let bytes = std::fs::read(&path).unwrap();
+    for (i, log) in head_logs(&bytes, S).iter().enumerate() {
+        let commits = log.iter().filter(|r| r.0 == Kind::Commit as u8).count();
+        assert_eq!(commits, 1, "head {i}: {log:?}");
+    }
+    assert_eq!(rows_of_v5_copy(&Archive::open(&path).unwrap()), want);
+}
+
+/// A v5 file whose caller rows of one name, and live rows of one stream,
+/// each exceed an 8 MiB region converts to a region file (FORMAT-v6-regions
+/// §R9), in row operations that each fit a region, with the file's
+/// contents; a linear conversion of the same file has the same contents.
+#[test]
+fn rows_of_one_name_or_stream_over_a_region_convert_to_a_region_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    {
+        let mut db = sqlite::ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta("s")).unwrap();
+        for i in 0..1000 {
+            let blob = vec![i as u8; 10 << 10];
+            db.insert_caller_rows(id, "events", &[CallerRow { ts: i, blob }])
+                .unwrap();
+            let mut r = row("cpu", i);
+            r.row = vec![i as u8; 10 << 10];
+            db.insert_wal_rows(id, &[r]).unwrap();
+        }
+    }
+    let linear = dir.path().join("linear.dendro");
+    std::fs::copy(&path, &linear).unwrap();
+    let want = contents_v5(&path);
+    drop(ArchiveMut::open_with_layout(&path, crate::archive::Layout::regions()).unwrap());
+    assert_eq!(
+        crate::archive::store::copy_tests::region_bytes_of(&path),
+        Some(8 << 20)
+    );
+    let db = Archive::open(&path).unwrap();
+    assert_eq!(contents!(&db), want);
+    let rep = db.verify(crate::archive::Depth::Full).unwrap();
+    assert!(rep.problems.is_empty(), "{:?}", rep.problems);
+    drop(ArchiveMut::open(&linear).unwrap());
+    assert_eq!(contents!(&Archive::open(&linear).unwrap()), want);
+}
+
+/// A fault armed on each call of an in-place conversion.
+#[derive(Clone, Copy, Debug)]
+enum Interrupt {
+    /// A crash; a write at the call lands its first `short` bytes.
+    Crash(Option<usize>),
+    /// The call fails, and later calls go through.
+    Fail,
+    /// The call and every later one fail, as on a medium that has died.
+    FailFrom,
+}
+
+/// An in-place conversion to a region file whose copy changes region and
+/// writes `Index` parts, with each of its writes, syncs, truncates,
+/// renames and directory syncs interrupted in turn by each of `modes`.
+/// After each, the path holds the v5 file or the v6 copy with the file's
+/// contents, and the next writer open succeeds, with the contents, and
+/// leaves a file that `verify` at `Depth::Full` accepts.
+fn interrupted_conversions_to_regions_lose_nothing(modes: &[Interrupt]) {
+    use crate::archive::store::copy_tests::{head_logs, regions, small_parts, S};
+    use crate::archive::{Depth, Faults};
+    let _p = small_parts();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    {
+        let mut db = sqlite::ArchiveMut::create(&path).unwrap();
+        for n in 0..2 {
+            let mut m = meta(&format!("s{n}"));
+            for i in 0..30 {
+                m.metadata.insert(format!("key{i:02}"), "v".repeat(60));
+            }
+            let id = db.insert_source(&m).unwrap();
+            for seq in 0..30u64 {
+                let m = SegmentMeta {
+                    rows: 1,
+                    first_ts: seq as i64 * 10 + 1,
+                    last_ts: seq as i64 * 10 + 2,
+                };
+                db.insert_segment(id, "cpu", seq, &m, &vec![seq as u8; 150 << 10])
+                    .unwrap();
+            }
+            db.insert_wal_rows(id, &[row("cpu", 1000)]).unwrap();
+        }
+        db.put_document("view", "main", "v/1", "{}").unwrap();
+    }
+    let image = std::fs::read(&path).unwrap();
+    let want = contents_v5(&path);
+    let dry = Faults::new();
+    drop(ArchiveMut::open_with_layout_and_faults(&path, regions(), &dry).unwrap());
+    assert_eq!(contents!(&Archive::open(&path).unwrap()), want);
+    // The fault-free run changes region and writes parts, so the calls
+    // below include those of a region change and of a part write.
+    let heads = head_logs(&std::fs::read(&path).unwrap(), S).len();
+    assert!(heads >= 3, "{heads} head regions");
+    let o = crate::archive::v6::log::open(&std::fs::File::open(&path).unwrap(), "t").unwrap();
+    assert!(
+        o.regions.unwrap().parts.refs().next().is_some(),
+        "the newest Index names parts"
+    );
+    let calls = dry.calls();
+    for (m, &mode) in modes.iter().enumerate() {
+        for n in 1..=calls {
+            let case = format!("{mode:?} at call {n} of {calls}");
+            let p = dir.path().join(format!("{m}-{n}.dendro"));
+            std::fs::write(&p, &image).unwrap();
+            let faults = Faults::new();
+            match mode {
+                Interrupt::Crash(short) => faults.crash_in(n, short),
+                Interrupt::Fail => faults.fail_in(n),
+                Interrupt::FailFrom => faults.fail_from_in(n),
+            }
+            let r = ArchiveMut::open_with_layout_and_faults(&p, regions(), &faults).map(drop);
+            assert!(faults.fired(), "{case}: never reached");
+            let sniffed = sniff(&p).unwrap();
+            assert!(
+                matches!(sniffed, Sniff::Stamped { version: 5 | 6 }),
+                "{case}: {sniffed:?} ({r:?})"
+            );
+            assert_eq!(contents!(&Archive::open(&p).unwrap()), want, "{case}");
+            crate::archive::clear_conversion_cache();
+            let mut opened = false;
+            for _ in 0..100 {
+                match ArchiveMut::open_with_layout(&p, regions()) {
+                    Ok(_) => {
+                        opened = true;
+                        break;
+                    }
+                    Err(Error::InUse { .. }) => {
+                        std::thread::sleep(std::time::Duration::from_millis(20))
+                    }
+                    Err(e) => panic!("{case}: {e}"),
+                }
+            }
+            assert!(opened, "{case}: in use for 2 s");
+            assert_eq!(sniff(&p).unwrap(), Sniff::Stamped { version: 6 });
+            let a = Archive::open(&p).unwrap();
+            assert_eq!(contents!(&a), want, "{case}");
+            let rep = a.verify(Depth::Full).unwrap();
+            assert!(rep.problems.is_empty(), "{case}: {:?}", rep.problems);
+            drop(a);
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    let left = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(left, 1, "only the first file is left");
+}
+
+/// [`interrupted_conversions_to_regions_lose_nothing`] with each call a
+/// crash, and once a single failure (as `tests/convert.rs` does with a
+/// smaller file that fits one region).
+#[test]
+fn a_conversion_to_regions_with_changes_and_parts_interrupted_at_any_call_loses_nothing() {
+    interrupted_conversions_to_regions_lose_nothing(&[Interrupt::Crash(None), Interrupt::Fail]);
+}
+
+/// The same with each call a crash that tears a write after 1 or 100,000
+/// bytes, and with the medium dead from each call on.
+#[test]
+fn a_conversion_to_regions_torn_or_on_a_dead_medium_at_any_call_loses_nothing() {
+    interrupted_conversions_to_regions_lose_nothing(&[
+        Interrupt::Crash(Some(1)),
+        Interrupt::Crash(Some(100_000)),
+        Interrupt::FailFrom,
+    ]);
+}
+
+/// Each stream's segment metadata and bytes, and live rows, by source
+/// labels.
+type Streams = Vec<(
+    String,
+    String,
+    Vec<(u64, SegmentMeta)>,
+    Vec<Vec<u8>>,
+    Vec<WalRow>,
+)>;
+
+macro_rules! streams {
+    ($db:expr) => {{
+        let db = $db;
+        let mut out: Streams = Vec::new();
+        for s in db.read_sources().unwrap() {
+            for name in ["cpu", "net"] {
+                let metas = db.read_segment_meta(s.id, name).unwrap();
+                let bytes = metas
+                    .iter()
+                    .map(|(seq, _)| db.read_segment_bytes(s.id, name, *seq).unwrap().unwrap())
+                    .collect();
+                out.push((
+                    format!("{:?}", s.meta.labels),
+                    name.to_string(),
+                    metas,
+                    bytes,
+                    db.live_wal(s.id, name).unwrap(),
+                ));
+            }
+        }
+        out
+    }};
+}
+
+fn rows_of_v5(path: &Path) -> Streams {
+    let db = sqlite::Archive::open_for_copy(path, None).unwrap();
+    streams!(&db)
+}
+
+fn rows_of_v5_copy(db: &Archive) -> Streams {
+    streams!(db)
+}
+
+/// A conversion to the regions layout leaves the file whole regions
+/// (FORMAT-v6-regions §R6.1): a small v5 file's copy is region 0, whole,
+/// at 64 MiB regions, more than the zeros its commits write ahead.
+#[test]
+fn a_small_v5_file_converts_to_one_whole_region() {
+    use crate::archive::v6::writer::regions::ZEROS_AHEAD;
+    const N: u64 = 64 << 20;
+    const { assert!(N > 4 * ZEROS_AHEAD) };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    {
+        let mut db = sqlite::ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta("s")).unwrap();
+        db.insert_wal_rows(id, &[row("cpu", 1)]).unwrap();
+    }
+    let layout = crate::archive::Layout::Regions { region_bytes: N };
+    drop(ArchiveMut::open_with_layout(&path, layout).unwrap());
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert_eq!(len, crate::archive::v6::region::FIRST_REGION + N);
+}
+
+/// A v4 or v5 file with a blob that does not fit a region is refused by a
+/// region writer and left as it was, and converts at a larger
+/// `region_bytes`: a 5 MiB segment at 4 MiB and at 8 MiB regions.
+#[test]
+fn a_v5_segment_over_a_region_is_refused_and_converts_at_a_larger_region() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5.dendro");
+    let data = vec![1u8; 5 << 20];
+    let m = SegmentMeta {
+        rows: 1,
+        first_ts: 1,
+        last_ts: 2,
+    };
+    {
+        let mut db = sqlite::ArchiveMut::create(&path).unwrap();
+        let id = db.insert_source(&meta("s")).unwrap();
+        db.insert_segment(id, "cpu", 0, &m, &data).unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let rg = |mib: u64| crate::archive::Layout::Regions {
+        region_bytes: mib << 20,
+    };
+    let e = ArchiveMut::open_with_layout(&path, rg(4)).unwrap_err();
+    assert!(e.to_string().contains("does not fit a region"), "{e}");
+    assert!(
+        bytes == std::fs::read(&path).unwrap(),
+        "the v5 file changed"
+    );
+    assert_eq!(sniff(&path).unwrap(), Sniff::Stamped { version: 5 });
+    let copies = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| {
+            let n = e.as_ref().unwrap().file_name();
+            n.to_string_lossy().contains(".dendro-convert-")
+        })
+        .count();
+    assert_eq!(copies, 0, "the refused copy is removed");
+    drop(ArchiveMut::open_with_layout(&path, rg(8)).unwrap());
+    let db = Archive::open(&path).unwrap();
+    let id = db.read_sources().unwrap()[0].id;
+    assert_eq!(db.read_segment_bytes(id, "cpu", 0).unwrap(), Some(data));
 }

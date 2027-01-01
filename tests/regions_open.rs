@@ -5,7 +5,7 @@
 //! image as a torn write, a lost page or a punch would.
 #![cfg(feature = "test-support")]
 
-use dendro::archive::{Archive, ArchiveMut, Depth, RegionFixture};
+use dendro::archive::{Archive, ArchiveMut, Depth, Layout, RegionFixture};
 use dendro::Error;
 
 const S: u64 = 4 << 20;
@@ -117,10 +117,10 @@ fn a_segment_in_an_earlier_region_reads_back() {
     assert_eq!(rows(&db), vec![11]);
 }
 
-/// A copy of a region file, by `serialize` and `snapshot_into`, is a file
-/// of the layout this build writes, with the same rows.
+/// A copy of a region file, by `serialize` and `snapshot_into`, is a region
+/// file with the same `region_bytes` and the same rows (§R9).
 #[test]
-fn a_region_file_copies_to_a_linear_file() {
+fn a_region_file_copies_to_a_region_file() {
     // The segment holds rows older than the live ones, as a seal leaves it.
     let mut f = with_rows(0);
     f.segment(SOURCE, STREAM, 1, 10, -10, 0, b"segment bytes");
@@ -130,17 +130,31 @@ fn a_region_file_copies_to_a_linear_file() {
     f.change_region();
     f.wal_row(SOURCE, STREAM, 13, &row(13));
     let db = open(&f);
-    let copy = Archive::open_bytes(db.serialize().unwrap()).unwrap();
+    let bytes = db.serialize().unwrap();
+    let copy = Archive::open_bytes(bytes.clone()).unwrap();
     assert_eq!(rows(&copy), vec![1, 2, 13]);
     assert_eq!(
         copy.read_segment_bytes(i64::from(SOURCE), "s", 1).unwrap(),
         Some(b"segment bytes".to_vec())
     );
-    // The copy is not a region file, so a writer opens it.
+    // Both copies are region files of `S`: a writer opens them with that
+    // layout and refuses the linear one.
     let dir = tempfile::tempdir().unwrap();
+    let serialized = dir.path().join("serialized.dendro");
+    std::fs::write(&serialized, &bytes).unwrap();
     let path = dir.path().join("copy.dendro");
     db.snapshot_into(&path).unwrap();
-    ArchiveMut::open(&path).unwrap();
+    let layout = Layout::Regions { region_bytes: S };
+    for p in [&serialized, &path] {
+        assert!(matches!(
+            ArchiveMut::open_with_layout(p, Layout::Linear),
+            Err(Error::UnsupportedFeature { .. })
+        ));
+        let w = ArchiveMut::open_with_layout(p, layout).unwrap();
+        drop(w);
+        let r = Archive::open(p).unwrap();
+        assert_eq!(rows(&r), vec![1, 2, 13]);
+    }
 }
 
 // --- §R12, row by row. ---
@@ -635,4 +649,40 @@ fn a_writer_refuses_a_region_file() {
         ArchiveMut::open(&path).unwrap_err(),
         Error::UnsupportedFeature { .. }
     ));
+}
+
+/// 400,000 caller rows with empty blobs of one name, in a region file of
+/// the default 8 MiB regions: their meta, 24 bytes a row, exceeds a
+/// region, and `serialize` and `snapshot_into` copy them.
+#[test]
+fn copies_of_empty_caller_rows_whose_meta_exceeds_a_region() {
+    use dendro::archive::{CallerRow, SourceMeta};
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("a.dendro");
+    let mut db = ArchiveMut::create_with_layout(&p, Layout::regions()).unwrap();
+    let m = SourceMeta {
+        labels: Default::default(),
+        metadata: Default::default(),
+        clock_anchor_wall_ns: 0,
+    };
+    let id = db.insert_source(&m).unwrap();
+    for c in 0..400 {
+        let r: Vec<_> = (0..1000)
+            .map(|i| CallerRow {
+                ts: c * 1000 + i,
+                blob: vec![],
+            })
+            .collect();
+        db.insert_caller_rows(id, "marks", &r).unwrap();
+    }
+    let count = |a: &Archive| {
+        a.read_caller_rows(id, "marks", i64::MIN, i64::MAX)
+            .unwrap()
+            .len()
+    };
+    let c = Archive::open_bytes(db.serialize().unwrap()).unwrap();
+    assert_eq!(count(&c), 400_000);
+    let b = d.path().join("b.dendro");
+    db.snapshot_into(&b).unwrap();
+    assert_eq!(count(&Archive::open(&b).unwrap()), 400_000);
 }

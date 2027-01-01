@@ -39,7 +39,7 @@ use crate::archive::v6::region::parts::{
 use crate::archive::v6::region::{
     addr, seed_crc, seq_of, Mapped, RegionHeader, Role, HEADER_BLOCK,
 };
-use crate::archive::v6::sys::{self, Durability};
+use crate::archive::v6::sys::Durability;
 use crate::error::Result;
 
 /// Whether bit `i` of a `dead` bitmap is set.
@@ -638,7 +638,7 @@ impl LogWriter {
                 &meta,
                 &bytes,
             );
-            let wrote = sys::write_at(self.file(), &self.faults, &rec, c.next);
+            let wrote = self.media.write_at(&self.faults, &rec, c.next);
             trace(|| format!("part of source {source_id} at {:#x}: {wrote:?}", c.next));
             if let Err(e) = wrote {
                 self.cold_failed(&e);
@@ -662,7 +662,7 @@ impl LogWriter {
             r.ends.insert(c.seq, next);
         }
         if !self.rg().mutated(Mutation::PartsNotSynced) {
-            let synced = sys::sync(self.file(), &self.faults, Durability::Commit);
+            let synced = self.media.sync(&self.faults, Durability::Commit);
             trace(|| format!("parts sync: {synced:?}"));
             if let Err(e) = synced {
                 self.cold_failed(&e);
@@ -720,7 +720,7 @@ impl LogWriter {
         let p = self.take_position(Rule::LowestFree);
         let (start, region_bytes) = (self.rg().start(p), self.rg().region_bytes);
         if self.media.len_now()? < start + region_bytes {
-            if let Err(e) = sys::grow_to(self.file(), &self.faults, start + region_bytes) {
+            if let Err(e) = self.media.grow_to(&self.faults, start + region_bytes) {
                 self.cold_failed(&e);
                 return Err(e);
             }
@@ -739,9 +739,12 @@ impl LogWriter {
         };
         r.free.remove(&p);
         let mut sync_failed = false;
-        let written =
-            sys::write_at(self.file(), &self.faults, &h.encode_block(), start).and_then(|()| {
-                sys::sync(self.file(), &self.faults, Durability::Commit)
+        let written = self
+            .media
+            .write_at(&self.faults, &h.encode_block(), start)
+            .and_then(|()| {
+                self.media
+                    .sync(&self.faults, Durability::Commit)
                     .inspect_err(|_| sync_failed = true)
             });
         trace(|| format!("cold header p{p} seq {}: {written:?}", h.seq));

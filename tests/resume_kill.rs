@@ -283,3 +283,13 @@ fn a_copy_killed_during_a_sync_resumes_to_the_origin() {
         origin.close();
     }
 }
+
+#[path = "support/region_files.rs"]
+mod region_files;
+
+/// Every test in this file again, on region files: a resumed copy killed
+/// partway through loses nothing on either layout.
+#[test]
+fn every_test_here_passes_on_region_files() {
+    region_files::rerun_on_region_files("every_test_here_passes_on_region_files", &[]);
+}

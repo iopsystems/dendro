@@ -2050,15 +2050,16 @@ not have records of their own, so one record can hold the last rows or
 caller rows, segments and the first documents, every record's body at
 most 64 MiB (or one larger blob). It runs beside the writer
 without pausing it. If a blob it needs is punched under it (§12.3), it
-refreshes its view and starts again, at most three times, then fails with
-`Error::Evicted`. It copies live rows before segments, for the reason in
-§11.3. A snapshot keeps stream order because nothing drops segments from
+refreshes its view and starts again, three runs in all, then fails with
+`Error::Evicted`; inside a caller's `read_snapshot` it runs once, since
+refreshing would move the caller's view. It copies live rows before
+segments, for the reason in §11.3. A snapshot keeps stream order because nothing drops segments from
 it while it is read; a writer that opens one and evicts frees its records
 only as each stream's newest copied segment leaves retention, until its
 first rebase. A reader fetches each segment's blob with a read of its
 own in either order, so the order changes where those reads land in the
 file, not how many there are or how many bytes they read. `serialize`
-returns the same bytes in memory. Both are exactly their log: they keep no zeros after it (§10.1).
+returns the same bytes in memory. Of a linear file, both are exactly their log: they keep no zeros after it (§10.1). Of a region file, both are whole regions, at least one (FORMAT-v6-regions §R9).
 
 `ArchiveMut::create_in_memory` is a writer over a growable buffer: no lock,
 no sync, no punching; its `serialize` is its buffer after a rebase.
@@ -2084,10 +2085,14 @@ The destination is a writing handle, and the copy is one `Commit` (or one
 per source, when a caller asks for that and accepts a partial copy on
 failure). The source is read in one view (§12.1); if a blob it needs is
 evicted under it, the copy writes nothing, refreshes its view and starts
-again, at most three times, as `snapshot_into` does. Both copy the live
+again, three runs in all, as `snapshot_into` does. Both copy the live
 rows first and the segments after, because a seal followed by an index can
 punch tick records under any live archive within seconds, while segments
-are punched only by retention and compaction. Blobs copied verbatim keep their CRCs; the copier checks each
+are punched only by retention and compaction. `copy_sources_into` stages
+every carried source's rows, caller rows and clock observations, then
+every segment in order of `last_ts`, then the stream bounds, then the
+documents. A file in the regions layout, as source or destination, is
+copied as FORMAT-v6-regions §R9 says. Blobs copied verbatim keep their CRCs; the copier checks each
 against its CRC as it streams it, and fails on a mismatch. The destination's
 `wal_floor` for each stream is the largest `last_ts` among the segments it
 received.
