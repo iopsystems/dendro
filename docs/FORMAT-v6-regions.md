@@ -213,6 +213,8 @@ forward, each checking under the region with consecutive numbers, with
   does not check, or a log that ends short of it, is damage (`Corrupt`).
   The lost-marker rule needs a record after the span, so it never applies
   at `prev_end`.
+- A synced view's cut (§R8.1) ends a log at the start of the commit it
+  leaves out, or at a lost marker just before it.
 - The newest head region ends at the first span that does not check, or
   at the region's end. Its final record's blobs are checked before the
   record is used, as §2.4 requires of a final record.
@@ -1911,6 +1913,25 @@ and `h` of §R8.2, and, when that vector holds a value whose `head_seq` is
 above `h`, a *bound*: the highest such `head_seq`, `b`, with the position
 and the `(seq, nonce)` of one value that carries it (§R8.2, "A head that
 failed, and the bound").
+
+**A synced view's cut.** When the last record a synced view would take
+is a commit with operations that §R2.5 does not show synced, the view
+leaves it out: it opens again (§R5) with the log of the region that
+holds the commit cut at the commit's start. The cut is the start of a
+record the reader read, so the cut log ends at the cut, or 64 bytes
+before it at a lost marker (§2.4) after the log's last record: nothing
+checks in those 64 bytes, and the log's last record and the record at
+the cut, the commit left out, are the two sides of a lost marker. The
+forward read cannot step over that marker itself, since the lost-marker
+rule needs the record after the span, and that record lies at the cut,
+outside the log it reads. A cut log that ends anywhere else is damage
+(`Corrupt`). A synced view cut at a lost marker ends before that
+marker, and `verify` of it does not report it. `verify` of a view reads
+the log cut at the view's end by the same rule: when the view's last
+record is a marker that is lost later, and a commit follows it, `verify`
+reports it as `LostSyncMarker`. Either cut, when it lies in another
+region than the base, or past the `prev_end` the base is read to, does not apply: the
+base's log ends where §R2.4 says.
 
 ### R8.2 Refresh
 
