@@ -860,9 +860,9 @@ pub fn shared_sources(a: &Archive, b: &Archive) -> Result<Vec<String>> {
 /// caller's [`read_snapshot`](Archive::read_snapshot) of `src` it runs
 /// once, since opening again would move the caller's view. So `encoder`
 /// and the spec's filters can be called again for the same source or
-/// stream, in up to three runs. On a source in the regions layout the
-/// source and stream filters are also called twice in each run, once to
-/// choose the blobs the copy reads ahead.
+/// stream, in up to three runs. When `src` is a reader of a file in the
+/// regions layout, each run also calls the source and stream filters
+/// before it copies anything, to choose the blobs it reads ahead.
 ///
 /// Into a destination in the regions layout the transaction is one commit,
 /// which must fit one region beside the `Index` the region change before
@@ -893,9 +893,10 @@ pub fn copy_sources_into(
 /// On `Err` nothing of the copy is staged in `tx`, as with
 /// [`copy_sources_into`]. It starts again on [`Error::Evicted`], so the
 /// encoder and the spec's filters can be called again, in up to three
-/// runs, the filters twice in each run on a source in the regions layout,
-/// and into a destination in the regions layout the whole
-/// transaction must fit one region, each as with [`copy_sources_into`].
+/// runs, the filters once more in each run when `src` is a reader of a
+/// file in the regions layout, and into a destination in the regions
+/// layout the whole transaction must fit one region, each as with
+/// [`copy_sources_into`].
 pub fn copy_sources_into_as_copies(
     src: &Archive,
     tx: &Transaction<'_>,

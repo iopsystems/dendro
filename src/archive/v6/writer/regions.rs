@@ -1272,8 +1272,9 @@ impl LogWriter {
     /// `Index`: the `Index` of the catalog as it is now, as planned with
     /// its parts, plus [`INDEX_SLACK`], as
     /// [`region_commit`](Self::region_commit) measures it. The plan runs
-    /// only then, so at most once per region change. `None` for a linear
-    /// file.
+    /// only then: once for each commit whose first operation does not fit
+    /// the head region, and once more for each time that operation is
+    /// halved. `None` for a linear file.
     pub(crate) fn region_batch_room(&self, meta: u64, body: u64) -> Option<u64> {
         let now = self.region_room()?;
         if commit_record_len(4 + meta, body) <= now {

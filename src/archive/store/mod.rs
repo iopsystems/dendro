@@ -2550,7 +2550,9 @@ impl Archive {
     /// not fit once entries that stay in the `Index`, such as clock offsets
     /// or a large metadata map, have grown it; the copy is then refused,
     /// and writes no file. Several rows that do not fit together are
-    /// written in smaller operations.
+    /// written in smaller operations. Each caller-row operation of the
+    /// copy adds an entry to the `Index`, so many small caller rows can
+    /// also be refused when the `Index` leaves only a few KiB of a region.
     ///
     /// Runs beside a writer without pausing it. When a blob it needs is
     /// gone under it ([`Error::Evicted`]), it opens the file again and

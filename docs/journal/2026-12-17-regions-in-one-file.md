@@ -5749,8 +5749,8 @@ Two defects were found in the merged code:
 Text corrected: which copies write rows in operations of at most
 256 KiB (`snapshot_into`, `serialize`, a conversion; `copy_sources_into*`
 stage a stream's or a name's rows as one operation), in the CHANGELOG and
-§R9; that on a region source the filters of `copy_sources_into*` run
-twice in each run, once for the read-ahead; that what a copy refuses is
+§R9; that on a reader of a region file each run of `copy_sources_into*`
+also calls the filters before it copies anything, for the read-ahead; that what a copy refuses is
 one row, a caller row with its name, since several rows are split; the
 doc of `Archive::prefetched`, which said a reopen empties it; and the
 module doc of the region writer, which said cleaning was absent.

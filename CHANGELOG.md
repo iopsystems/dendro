@@ -183,13 +183,17 @@ prerelease, but does not publish to crates.io.
   released when the copy uses it and the rest when the copy returns. A
   copy of a region file is whole regions, at least one, and is refused,
   writing no file, when a segment, a document or one row (a caller row
-  with its name) that filled most of a source region no longer fits beside the copy's `Index`, which holds
-  the rows and clock offsets copied before the segments. Into a region
-  file, `snapshot_into`, `serialize` and the conversion write the rows
-  of one stream or one name in operations of at most 256 KiB, each row
-  counted with 36 bytes of meta, or of fewer rows when the head region
-  has less room, or of one larger row; `copy_sources_into*` stage the
-  rows of one stream or one name as one operation.
+  with its name) that filled most of a source region no longer fits
+  beside the copy's `Index`, which holds the rows and clock offsets
+  copied before the segments, or when many small caller rows, each
+  operation of which adds an entry to the `Index`, no longer fit. Into a
+  region file, `snapshot_into`, `serialize` and the conversion write the
+  rows of one stream or one name in operations of at most 256 KiB of
+  rows, each row counted with 36 bytes of meta and the operation's name
+  not counted, or of fewer rows when an operation fits neither the head
+  region nor an empty region beside the `Index`, or of one larger row;
+  `copy_sources_into*` stage the rows of one stream or one name as one
+  operation.
   `copy_sources_into` into a region file is one commit, as into a linear
   one, so a copy larger than a region is refused with nothing written.
   Behind `test-support`: `ArchiveMut::create_with_layout_and_faults` and
