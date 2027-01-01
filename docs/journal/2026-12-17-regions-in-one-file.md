@@ -5607,3 +5607,30 @@ was traced with it on: a pass cleans a cold region of parts (seq 6), and
 in the first that frees and reuses the position the test names; in the
 second its syncs come before the one the test fails.
 
+Two tests that came with main (`sim/directed_parts/open_rules.rs`)
+assumed that left head regions wait for a writer open. Their fixture now
+keeps them for the open (`set_free_heads_for_test(false)`), and the
+check that a deferred free was made compares the region's `seq` as well
+as its position, since a cleaning after the change reused position 0
+for a cold region (traced).
+
+The random cleaning test (`random_cleaning_with_readers`) now also
+writes, retires and resets rows of two WAL streams, and reads them back
+after every step, so its passes carry rows. Its first run failed on
+seeds 40, 104 and 255 at step 1 with "synced after an end: contents
+never written". The cause was in the test: the setup's last commit was
+now the rows', a synced view may leave it out, and the run's history
+knew only the model before the segment. The setup now writes its rows
+before its segment, and the first history entry is the model before the
+segment, rows included.
+
+**Counts at this round's code** (rustc 1.101.0). `SIM_IN_ORDER=1
+SIM_LAYOUT=regions run-seeds.sh adversarial 0 1000 4` exits 0: of the
+1000 seeds, 845 cleaned a region, 898 freed a head region while the
+writer ran, 159 ended a pass on a failure and 427 refused a cleaning.
+The linear sweep over the same range fails only on seeds 180 and 697.
+`random_cleaning_with_readers` passes seeds 1..301 in each crash mode
+(release build): 21687 cleanings, at most 15 victims in one pass, no
+pass at its cap and no failed bound; 2366 held views read as evicted.
+`random_work_with_verify_after_every_end` passes seeds 301..401.
+
