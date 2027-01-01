@@ -192,7 +192,9 @@ fn sim(mode: CrashMode) -> Sim {
         first_ts: 0,
         last_ts: 5,
     };
-    w.insert_segment(id, "s", 0, &m, &payload(0, 30)).unwrap();
+    // The rows first: a synced view may leave out the setup's last commit,
+    // the segment's, and the run's first history entry is the model
+    // before it.
     let row = |s: &str| crate::archive::WalRow {
         stream: s.into(),
         ts: 1,
@@ -200,6 +202,7 @@ fn sim(mode: CrashMode) -> Sim {
         row: vec![9; 5],
     };
     w.insert_wal_rows(id, &[row("w"), row("x")]).unwrap();
+    w.insert_segment(id, "s", 0, &m, &payload(0, 30)).unwrap();
     w.with_log_writer(|lw| {
         let s = lw.catalog().sources.values().next().unwrap();
         WX.with(|c| c.set((s.stream_id("w").unwrap(), s.stream_id("x").unwrap())));
@@ -544,6 +547,10 @@ fn random_clean(seed: u64, steps: u64, mode: CrashMode) -> Result<Counts, String
         .insert(0, (crc32c::crc32c(&payload(0, 30)), 30, None));
     first.rows.insert((0, 1), vec![9; 5]);
     first.rows.insert((1, 1), vec![9; 5]);
+    let before_segment = Model {
+        segs: BTreeMap::new(),
+        ..first.clone()
+    };
     let mut r = Run {
         s,
         rng,
@@ -556,7 +563,7 @@ fn random_clean(seed: u64, steps: u64, mode: CrashMode) -> Result<Counts, String
         n: Counts::default(),
         // Before segment 0's commit: a synced view leaves out a final
         // commit not yet marked as synced.
-        hist: vec![Model::default()],
+        hist: vec![before_segment],
     };
     let mut plain = Archive::open(&r.s.path).map_err(|e| e.to_string())?;
     let mut synced = Archive::open(&r.s.path).map_err(|e| e.to_string())?;
