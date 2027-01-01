@@ -1926,7 +1926,8 @@ after, for a cleaning that stopped or was refused as well. The writer
 also reports `held_positions` (§R6.3), and the closed regions outside
 the bound of §R7.5 by kind: `regions_waiting` (§R7.4, *waits*),
 `regions_uncleanable` (a refused cleaning, at the region's present
-live-byte count), and `regions_with_stream_records` (a region holding a
+live-byte count, or a read of a cleaning that failed under the present
+base head region), and `regions_with_stream_records` (a region holding a
 stream's `rows_from` record, or its `carry` record with no live row,
 which cleaning does not restate, §R7.4 step 6).
 

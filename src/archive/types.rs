@@ -561,8 +561,9 @@ pub struct RegionSpaceStats {
     pub regions_waiting: u64,
     /// Closed regions whose cleaning was refused at their present live-byte
     /// count (rows or a document that do not fit one commit, a body that
-    /// cannot be restated, or damage): not chosen again until the count
-    /// changes. Outside §R7.5's bound.
+    /// cannot be restated, or damage), not chosen again until the count
+    /// changes, and those where a read of a cleaning failed, not chosen
+    /// again until the head region changes. Outside §R7.5's bound.
     pub regions_uncleanable: u64,
     /// Closed regions holding a stream's `rows_from` record, or its `carry`
     /// record with no live row in it, which cleaning does not restate
