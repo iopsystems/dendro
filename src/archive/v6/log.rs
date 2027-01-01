@@ -240,8 +240,9 @@ pub(crate) struct Opened {
     pub(crate) since_index_bytes: u64,
     /// The offsets of the sync markers the forward read stepped over as
     /// lost (§2.4, "A lost sync marker"), each before a record it kept;
-    /// in a region log cut at a record's start, also the lost marker just
-    /// before the cut that the log ends at ([`LogEnd::Cut`]).
+    /// in a region log cut at a record boundary a reader read, also the
+    /// lost marker just before the cut that the log ends at
+    /// ([`LogEnd::Cut`]).
     pub(crate) lost_markers: Vec<u64>,
     /// The file's length as the attempt that found this log read it (§4.2
     /// step 2). A writer keeps the file longer than its log (§10.1), so it
@@ -1991,7 +1992,7 @@ pub(crate) enum LogEnd {
     /// A head region that is not the newest, read to the `prev_end` that
     /// head region seq `successor` names: exactly at `limit`.
     PrevEnd { successor: u64 },
-    /// A cut at the start of a record a reader read, `limit`: at the cut,
+    /// A cut at a record boundary a reader read, `limit`: at the cut,
     /// or [`MARKER_LEN`] bytes before it when those bytes are a lost
     /// marker after the log's last record, which the record at the cut
     /// shows ([`cut_after_lost_marker`]). The forward read cannot step
@@ -2000,9 +2001,10 @@ pub(crate) enum LogEnd {
     Cut,
 }
 
-/// Whether the log `opened`, read up to a cut at a record's start,
-/// `cut`, ends [`MARKER_LEN`] bytes before the cut at a lost marker (§2.4,
-/// "A lost sync marker"; FORMAT-v6-regions §R8.1): it ends exactly
+/// Whether the log `opened`, read up to a cut at a record boundary a
+/// reader read, `cut`, ends [`MARKER_LEN`] bytes before the cut at a
+/// lost marker (§2.4, "A lost sync marker"; FORMAT-v6-regions §R8.1): it
+/// ends exactly
 /// [`MARKER_LEN`] bytes before `cut`, nothing checks at its end, and its
 /// last record and the record at the cut, read up to the end of the
 /// region, are the two sides of a lost marker ([`is_lost_marker`]). `r`

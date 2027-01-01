@@ -1925,9 +1925,12 @@ the cut, the commit left out, are the two sides of a lost marker. The
 forward read cannot step over that marker itself, since the lost-marker
 rule needs the record after the span, and that record lies at the cut,
 outside the log it reads. A cut log that ends anywhere else is damage
-(`Corrupt`). The lost marker is reported as one the forward read steps
-over is (`LostSyncMarker`). A cut that lies in another region than the
-base, or past the `prev_end` the base is read to, does not apply: the
+(`Corrupt`). A synced view cut at a lost marker ends before that
+marker, and `verify` of it does not report it. `verify` of a view reads
+the log cut at the view's end by the same rule: when the view's last
+record is a marker that is lost later, and a commit follows it, `verify`
+reports it as `LostSyncMarker`. Either cut, when it lies in another
+region than the base, or past the `prev_end` the base is read to, does not apply: the
 base's log ends where §R2.4 says.
 
 ### R8.2 Refresh
