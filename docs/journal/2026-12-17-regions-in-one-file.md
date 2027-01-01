@@ -6227,3 +6227,139 @@ Two tests passed under a mutation and are tightened:
 | `a_copy_reads_every_blob_ahead_oldest_region_first`, source a's segment now with a caller index, 6 reads | `copy_refs` not adding a segment's caller index | "every blob read ahead: [1, 2, 3, 3, 3]", left 5, right 6 |
 
 Main had not moved since the fourth round's merge.
+
+## 2026-12-31: a synced read after a lost marker before an unmarked last commit
+
+Found by the random cleaning test, which let it pass: a synced read
+after an end that failed with "not at the prev_end" was counted, not
+failed, when `verify` reported a lost marker. The file is undamaged. Its
+last commit was synced and has no marker after it, and the marker after
+the commit before it was lost (§R2.4). A plain open steps over the lost
+marker and reads everything, and `verify` at `Depth::Full` reports only
+`LostSyncMarker`. A synced read failed:
+
+    Corrupt: the log of region seq 1 ends at log address 0x100001328, not at the prev_end 0x100001368 its successor names
+
+**The mechanism.** A synced view leaves out a last commit that nothing
+shows to be synced (§R2.5), and opens again with the log cut at that
+commit's start (`open_region_view`, `open_capped`). The cut log was read
+with the check for a base region's `prev_end`: it had to end at the cut
+exactly. The walk of the cut log reaches the commit before the lost
+marker, finds nothing that checks at its end, and tries §2.4's
+lost-marker rule, which needs the record 64 bytes on. That record is
+the commit left out, at the cut, outside the log the walk reads. So the
+log ends 64 bytes (0x40) before the cut, and the check refused it,
+naming a successor the file did not have.
+
+**The rule** (§R8.1, "A synced view's cut"). A cut log ends at the cut,
+or 64 bytes before it when nothing checks in those bytes and the log's
+last record and the record at the cut are the two sides of a lost
+marker (`is_lost_marker`). `region_log` takes a `LogEnd`: `Open` for
+the newest head region, `PrevEnd { successor }` for a base read to a
+`prev_end`, which must end there exactly as before and whose error now
+names the head region whose `prev_end` it is, and `Cut`, whose error
+says where the cut was (`cut_after_lost_marker`).
+
+**Where else a log is read to a bound.**
+
+- A base region whose `prev_end` follows a lost marker: the record that
+  ends at `prev_end` is a commit, an `Index` or a `Closed` whose sync
+  returned (§R2.4, §R6.3), inside the bound. When it is a commit, the
+  walk steps over a lost marker before it. A `Closed` follows an
+  `Index`, not a marker, so no marker can be lost just before it. A
+  marker just before an `Index` there cannot be lost by a power loss: a
+  marker is lost only when the sync of the record after it has not
+  returned (FORMAT-v6 §2.4, "A lost sync marker"), and that `Index`'s
+  sync returned and covers the marker written before it. Not affected;
+  `a_synced_read_to_a_prev_end_after_a_lost_marker`.
+- `region_held_back` in a refresh pops the last commit from what the
+  refresh found and never cuts a log. A refresh that opens again goes
+  through `open_region_view` and was affected, as the test shows: a view
+  whose last record was the lost marker finds its tail gone and opens
+  again.
+- The publisher opens through `read_synced`, the same path.
+- `verify` of a held view caps at the view's end. When the view's last
+  record is a marker, a commit is written after it and the marker is
+  then lost, the cut log ends 64 bytes before the cut and the allowance
+  applies. The open lists that marker with the lost markers it stepped
+  over, so `verify` reports `LostSyncMarker` at the offset a fresh open
+  reports, at either depth. Before the change it reported `Corrupt`.
+  In a region file only `verify` reads that list from a capped open; a
+  writer's open is never capped, and the linear writer's list comes
+  from the linear open. The marker lies after the log's last record, so
+  the forward read's list, built from gaps between records, cannot hold
+  it too.
+- The linear layout cuts the file (`Capped`) and `log::open` takes the
+  log wherever it ends; not affected.
+
+**Tests** (`store/synced_lost_marker_tests.rs`). Run against main's
+`log.rs`, `region/open.rs` and `random_clean.rs`, with the tests of this
+change, 7 of 11 fail:
+
+| Test | On main |
+|---|---|
+| `a_synced_read_of_an_unmarked_commit_after_a_lost_marker` | `Corrupt` "not at the prev_end" |
+| `a_synced_refresh_reaches_an_unmarked_commit_after_a_lost_marker` | the same |
+| `a_publisher_opens_on_an_unmarked_commit_after_a_lost_marker` | the same |
+| `a_cut_log_short_of_the_cut_without_a_lost_marker_is_corrupt` | its first capped open, of the undamaged file, the same |
+| `verify_of_a_held_view_reports_its_last_marker_lost` | `verify` reports `Corrupt`, not `LostSyncMarker` |
+| `a_damaged_commit_before_the_cut_is_not_dropped` | `Corrupt`, but the message names a `prev_end`, not the cut |
+| `a_record_at_the_cut_that_is_not_after_a_lost_marker_is_corrupt` | the same |
+
+The last two hold on main apart from the message; they guard the
+allowance, each under a mutation below. Green on main and kept as
+guards: a region change between the lost marker and the last commit, a
+base read to a `prev_end` after a lost marker, the linear layout, and
+`a_damaged_commit_before_a_prev_end_is_corrupt`. All 11 pass with the
+fix.
+
+**The allowance must be at the cut.** The first version of
+`cut_after_lost_marker` took the log's end plus 64 bytes as the cut, so
+it applied wherever the log stopped one marker before a record that
+framed. A file `[C0][marker lost][C1, one blob byte damaged][marker
+lost][C2, no marker]`: the view cuts at C2, C1 is the cut log's final
+record and its blob check fails, so the log ends at C0, and C1, 64
+bytes on, frames and is numbered two more. The synced read returned
+segment 0 only and dropped the acknowledged C1 with no error. The check
+now receives the cut and applies only when the log ends exactly 64
+bytes before it.
+
+Each guard was seen red under a mutation, one at a time:
+
+| Mutation | Fails |
+|---|---|
+| the cut taken as the log's end plus 64 bytes | `a_damaged_commit_before_the_cut_is_not_dropped` (returns `Ok`) |
+| `PrevEnd` accepting any end | `a_damaged_commit_before_a_prev_end_is_corrupt` (each of its four files opens) |
+| `PrevEnd` read as `Cut` | the same test, by its message only |
+| `is_lost_marker` ignored, any record that frames at the cut accepted | `a_record_at_the_cut_that_is_not_after_a_lost_marker_is_corrupt` (no problem) |
+| the lost marker not listed | `verify_of_a_held_view_reports_its_last_marker_lost` |
+| `Cut` checked as `PrevEnd` (main's check) | the 7 tests above |
+
+`PrevEnd` read as `Cut` gives the same outcome as `PrevEnd` on every
+file a writer makes, apart from the message: the allowance needs a
+record that frames at the bound, 64 bytes after the log's end, and
+`prev_end` is the end of a commit, an `Index` or, when the change is
+the first work after a clean close, a `Closed`, never past a marker. A
+commit with operations and an `Index` are longer than 64 bytes. A
+`Closed` is 64 bytes, but follows only an `Index` (FORMAT-v6 §2.4), and
+the allowance needs a commit with operations as the log's last record.
+The record at the cut in the last guard is an `Index` the writer wrote
+in the same region after the marker: it frames and is numbered two
+more, but it names itself, not the `Index` of the commit before the
+marker.
+
+**The random test.** `random_clean.rs` no longer has the allowance; it
+counts the synced reads whose cut log ended at a lost marker. Without
+the fix, over seeds 1 to 300 of 150 steps in each crash mode, 11 runs
+reached the allowance, 12 times: seeds 2, 78, 95, 118, 221 (twice) and
+235 adversarial, 193 and 267 in xfs and ext4, 233 in xfs. With the fix
+the same sweep has no bad run and counts 12 cuts at a lost marker in 11
+runs; the default 120 steps count 11 in 10 runs.
+
+After the allowance was confined to the cut, release builds:
+`random_cleaning_with_readers` over seeds 1 to 300 of 150 steps in each
+crash mode has no bad run and counts 12 cuts at a lost marker in 11
+runs; `random_work_with_verify_after_every_end` over seeds 1 to 300 has
+0 bad; the regions sweep of seeds 0 to 999, adversarial, exits 0 with
+1000 seeds ok. No code of the linear layout changed, so the linear
+sweep was not run again.

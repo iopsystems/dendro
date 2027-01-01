@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::parts::PartCache;
 use super::{addr, seq_of, Mapped, RegionHeader, Role, Slot, Space, Vector, HEADER_BLOCK};
 use crate::archive::v6::io::ReadAt;
-use crate::archive::v6::log::{region_holds_a_record, region_log, Counts, Opened};
+use crate::archive::v6::log::{region_holds_a_record, region_log, Counts, LogEnd, Opened};
 
 /// How many times an open restarts before it reports `Evicted` (§R5 step
 /// 6): eight, where a linear file's open has three, since a writer changes
@@ -316,10 +316,12 @@ fn attempt<R: ReadAt + ?Sized>(
         (base, limit, Some(newest))
     };
     // A cap in the base region cuts its log there; the log must then end
-    // exactly at it, since a reader caps only at a record boundary it read.
-    let (limit, exact) = match cap {
-        Some(c) if seq_of(c) == base.seq && c <= limit => (c, true),
-        _ => (limit, in_progress.is_some()),
+    // at it, since a reader caps only at a record boundary it read, or at
+    // a lost marker just before it (`LogEnd::Cut`).
+    let (limit, end) = match (cap, in_progress) {
+        (Some(c), _) if seq_of(c) == base.seq && c <= limit => (c, LogEnd::Cut),
+        (_, Some(h)) => (limit, LogEnd::PrevEnd { successor: h.seq }),
+        (_, None) => (limit, LogEnd::Open),
     };
     let base_index = addr(base.seq, HEADER_BLOCK);
     let first_number = base
@@ -345,7 +347,7 @@ fn attempt<R: ReadAt + ?Sized>(
     // records name.
     let mut parts = seed.seed();
     let mut opened = region_log(
-        &m, what, header, base_index, limit, exact, file_len, counts, &mut parts,
+        &m, what, header, base_index, limit, end, file_len, counts, &mut parts,
     )?;
     parts.retain_used();
     debug_assert_eq!(seq_of(opened.end), base.seq);

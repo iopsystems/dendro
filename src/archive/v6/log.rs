@@ -239,7 +239,10 @@ pub(crate) struct Opened {
     pub(crate) since_index_records: u64,
     pub(crate) since_index_bytes: u64,
     /// The offsets of the sync markers the forward read stepped over as
-    /// lost (§2.4, "A lost sync marker"), each before a record it kept.
+    /// lost (§2.4, "A lost sync marker"), each before a record it kept;
+    /// in a region log cut at a record boundary a reader read, also the
+    /// lost marker just before the cut that the log ends at
+    /// ([`LogEnd::Cut`]).
     pub(crate) lost_markers: Vec<u64>,
     /// The file's length as the attempt that found this log read it (§4.2
     /// step 2). A writer keeps the file longer than its log (§10.1), so it
@@ -1818,8 +1821,7 @@ fn region_search<'a, R: ReadAt + ?Sized>(
 /// ([`super::region::Mapped`]); the log starts at the `Index` at
 /// `index_at` and is read forward, each record checking under the region
 /// with consecutive numbers and §2.4's lost-marker rule, up to `limit`.
-/// With `exact`, the log must end at `limit` (a region that is not the
-/// newest, read to the `prev_end` its successor names). An `Index` inside
+/// `end` says where the log must end ([`LogEnd`]). An `Index` inside
 /// the log is part of it; the catalog is built from the last one, as a
 /// linear file's from its newest. `file_len` sizes the search budget.
 /// The parts every `Index` of the log names are read once each and kept in
@@ -1835,7 +1837,7 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
     header: &HeaderMeta,
     index_at: u64,
     limit: u64,
-    exact: bool,
+    end: LogEnd,
     file_len: u64,
     counts: &mut Counts,
     parts: &mut PartCache,
@@ -1934,7 +1936,7 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
                 checked.insert(key);
             }
         }
-        let opened = build(&mut s, header, &chain[newest..], Some(parts))?;
+        let mut opened = build(&mut s, header, &chain[newest..], Some(parts))?;
         // §R5 step 5 for a commit's references: a `MoveBlobs` after the
         // newest `Index` can name a cold region the header vector does not
         // hold (`Space::move_to_addr`), harmless while the segment it moved
@@ -1944,20 +1946,116 @@ pub(crate) fn region_log<R: ReadAt + ?Sized>(
                 return Err(Attempt::Failed(corrupt(what, m)));
             }
         }
-        if exact && opened.end != limit {
-            return Err(Attempt::Failed(corrupt(
-                what,
-                format!(
-                    "the log of region seq {} ends at log address {:#x}, not at the prev_end \
-                     {limit:#x} its successor names",
-                    super::region::seq_of(index_at),
-                    opened.end
-                ),
-            )));
+        let seq = super::region::seq_of(index_at);
+        match end {
+            LogEnd::Open => {}
+            LogEnd::PrevEnd { successor } if opened.end != limit => {
+                return Err(Attempt::Failed(corrupt(
+                    what,
+                    format!(
+                        "the log of region seq {seq} ends at log address {:#x}, not at the \
+                         prev_end {limit:#x} that head region seq {successor} names",
+                        opened.end
+                    ),
+                )));
+            }
+            LogEnd::PrevEnd { .. } => {}
+            LogEnd::Cut if opened.end == limit => {}
+            LogEnd::Cut if cut_after_lost_marker(r, what, header, &opened, limit)? => {
+                // Reported as the forward read reports a marker it steps
+                // over: the offset where the lost marker starts.
+                opened.lost_markers.push(opened.end);
+            }
+            LogEnd::Cut => {
+                return Err(Attempt::Failed(corrupt(
+                    what,
+                    format!(
+                        "the log of region seq {seq}, cut at log address {limit:#x}, ends at \
+                         log address {:#x}",
+                        opened.end
+                    ),
+                )));
+            }
         }
         Ok(opened)
     })();
     run.map_err(|a| attempt_error(what, a))
+}
+
+/// Where a head region's log, read up to a bound `limit`, must end
+/// (FORMAT-v6-regions §R2.4, §R8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogEnd {
+    /// The newest head region, with no cut in it: at the first span that
+    /// does not check, or at `limit`.
+    Open,
+    /// A head region that is not the newest, read to the `prev_end` that
+    /// head region seq `successor` names: exactly at `limit`.
+    PrevEnd { successor: u64 },
+    /// A cut at a record boundary a reader read, `limit`: at the cut,
+    /// or [`MARKER_LEN`] bytes before it when those bytes are a lost
+    /// marker after the log's last record, which the record at the cut
+    /// shows ([`cut_after_lost_marker`]). The forward read cannot step
+    /// over that marker: the record after it lies at the cut, outside the
+    /// log it reads. The marker is listed in [`Opened::lost_markers`].
+    Cut,
+}
+
+/// Whether the log `opened`, read up to a cut at a record boundary a
+/// reader read, `cut`, ends [`MARKER_LEN`] bytes before the cut at a
+/// lost marker (§2.4, "A lost sync marker"; FORMAT-v6-regions §R8.1): it
+/// ends exactly
+/// [`MARKER_LEN`] bytes before `cut`, nothing checks at its end, and its
+/// last record and the record at the cut, read up to the end of the
+/// region, are the two sides of a lost marker ([`is_lost_marker`]). `r`
+/// reads at log addresses.
+fn cut_after_lost_marker<R: ReadAt + ?Sized>(
+    r: &R,
+    what: &str,
+    header: &HeaderMeta,
+    opened: &Opened,
+    cut: u64,
+) -> std::result::Result<bool, Attempt> {
+    let Some(region_bytes) = header.region_bytes else {
+        return Ok(false);
+    };
+    if opened.end.checked_add(MARKER_LEN) != Some(cut) {
+        return Ok(false);
+    }
+    let region_end = super::region::addr(super::region::seq_of(opened.end), region_bytes);
+    let read = |at: u64| match read_framed(r, at, region_end) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        f => f.map_err(|e| read_err(what, e)),
+    };
+    if read(opened.end)?.is_some() {
+        return Ok(false);
+    }
+    let Some(next) = read(cut)? else {
+        return Ok(false);
+    };
+    let Some(prev) = record_ending_at(r, opened.end).map_err(|e| read_err(what, e))? else {
+        return Ok(false);
+    };
+    let lost = is_lost_marker(&prev, &next);
+    #[cfg(test)]
+    if lost {
+        CUT_AT_LOST_MARKER.with(|n| n.set(n.get() + 1));
+    }
+    Ok(lost)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many cut logs, on this thread, ended at a lost marker before
+    /// the cut ([`cut_after_lost_marker`]).
+    static CUT_AT_LOST_MARKER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Take the count of cut logs that ended at a lost marker before the cut,
+/// on this thread, since the last call.
+#[cfg(all(test, feature = "write"))]
+pub(crate) fn take_cut_at_lost_marker() -> u64 {
+    CUT_AT_LOST_MARKER.with(|n| n.replace(0))
 }
 
 /// A segment blob of `catalog` that lies in a region `space` does not

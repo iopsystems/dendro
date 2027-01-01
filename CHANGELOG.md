@@ -90,6 +90,12 @@ prerelease, but does not publish to crates.io.
   at `Depth::Full` checks each moved blob through the reference that
   names it. A linear file holding one of these operations is refused as
   one holding any unknown operation with the high bit set.
+  A synced read, which a publisher makes, leaves out a last commit that
+  neither a record after it nor a later head region's `prev_end` shows
+  synced, and reads the state before it, also when the marker after the
+  commit before it was lost (FORMAT-v6-regions §R8.1, "A synced view's
+  cut"); `verify` of a view whose last marker is lost later, with a commit
+  after it, reports `LostSyncMarker`.
   By default every writer still writes
   the layout of the earlier 0.9.0 prereleases, and `ArchiveMut::open` and
   `Writer::open` refuse a region file with `Error::UnsupportedFeature`.

@@ -145,7 +145,9 @@ struct Counts {
     held: u64,
     held_evicted: u64,
     reads: u64,
-    lost_marker_synced: u64,
+    /// Synced reads after an end whose cut log ended at a lost marker
+    /// before the cut (FORMAT-v6-regions §R8.1).
+    cut_at_lost_marker: u64,
     /// Victims the writer's cleaner cleaned, and the most victims one
     /// pass had (FORMAT-v6-regions §R7.4).
     cleanings: u64,
@@ -697,7 +699,10 @@ fn random_clean(seed: u64, steps: u64, mode: CrashMode) -> Result<Counts, String
             if let Err(e) = r.reader(&plain, "after an end") {
                 return context(&r, step, e);
             }
-            match synced.read_synced(|db| read_all(db, r.s.src)) {
+            crate::archive::v6::log::take_cut_at_lost_marker();
+            let read = synced.read_synced(|db| read_all(db, r.s.src));
+            r.n.cut_at_lost_marker += crate::archive::v6::log::take_cut_at_lost_marker();
+            match read {
                 Ok(m) if !r.written(&m) => {
                     return context(
                         &r,
@@ -706,23 +711,6 @@ fn random_clean(seed: u64, steps: u64, mode: CrashMode) -> Result<Counts, String
                     )
                 }
                 Ok(_) => {}
-                // Not of these operations: a synced read after a lost
-                // marker (§R2.4) can refuse the base's log as ending short
-                // of its successor's `prev_end`, with or without them.
-                // `verify` must report the lost marker.
-                Err(e) if e.to_string().contains("not at the prev_end") => {
-                    let lost = problems(&r.s.path)
-                        .iter()
-                        .any(|p| matches!(p, crate::archive::Problem::LostSyncMarker { .. }));
-                    if !lost {
-                        return context(
-                            &r,
-                            step,
-                            format!("synced after an end: {e}, with no lost marker"),
-                        );
-                    }
-                    r.n.lost_marker_synced += 1;
-                }
                 Err(e) => return context(&r, step, format!("synced after an end: {e}")),
             }
             if let Err(e) = r.verify("after an end") {
@@ -779,6 +767,7 @@ fn random_clean(seed: u64, steps: u64, mode: CrashMode) -> Result<Counts, String
 fn run_seeds(from: u64, to: u64, steps: u64, modes: &[CrashMode], all: bool) {
     let mut bad = vec![];
     let mut n = Counts::default();
+    let mut seeds_at_lost_marker = 0u64;
     for seed in from..to {
         for &mode in modes {
             let r = std::panic::catch_unwind(|| random_clean(seed, steps, mode));
@@ -793,9 +782,10 @@ fn run_seeds(from: u64, to: u64, steps: u64, modes: &[CrashMode], all: bool) {
                     n.held += c.held;
                     n.held_evicted += c.held_evicted;
                     n.reads += c.reads;
-                    n.lost_marker_synced += c.lost_marker_synced;
                     n.cleanings += c.cleanings;
                     n.most_victims = n.most_victims.max(c.most_victims);
+                    n.cut_at_lost_marker += c.cut_at_lost_marker;
+                    seeds_at_lost_marker += u64::from(c.cut_at_lost_marker > 0);
                 }
                 Ok(Err(e)) => {
                     println!("seed {seed} {mode:?}: {e}");
@@ -814,7 +804,7 @@ fn run_seeds(from: u64, to: u64, steps: u64, modes: &[CrashMode], all: bool) {
             }
         }
     }
-    println!("{n:?}");
+    println!("{n:?}; runs with a cut at a lost marker: {seeds_at_lost_marker}");
     assert!(n.moves > 0 && n.caller > 0 && n.docs > 0 && (n.held_evicted > 0 || !all));
     assert!(n.cleanings > 0 || !all, "the cleaner cleaned nothing");
     assert!(bad.is_empty(), "{} bad: {bad:?}", bad.len());
