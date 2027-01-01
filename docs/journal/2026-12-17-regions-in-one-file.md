@@ -5966,3 +5966,11 @@ reached the allowance, 12 times: seeds 2, 78, 95, 118, 221 (twice) and
 235 adversarial, 193 and 267 in xfs and ext4, 233 in xfs. With the fix
 the same sweep has no bad run and counts 12 cuts at a lost marker in 11
 runs; the default 120 steps count 11 in 10 runs.
+
+After the allowance was confined to the cut, release builds:
+`random_cleaning_with_readers` over seeds 1 to 300 of 150 steps in each
+crash mode has no bad run and counts 12 cuts at a lost marker in 11
+runs; `random_work_with_verify_after_every_end` over seeds 1 to 300 has
+0 bad; the regions sweep of seeds 0 to 999, adversarial, exits 0 with
+1000 seeds ok. No code of the linear layout changed, so the linear
+sweep was not run again.
