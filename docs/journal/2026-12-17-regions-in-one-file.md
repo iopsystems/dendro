@@ -5757,6 +5757,89 @@ read as evicted. `random_work_with_verify_after_every_end` passes seeds
 found nothing (39279, 27170, 28230 and 6198 runs). Each test this round
 added was seen red under its mutation on this code.
 
+## Step 5b, fourth round: reads that grew with the names, and the retry rule
+
+A review of the third round found one cost defect, one retry rule that
+kept a region for no reason, and mutations no test caught. Tests are in
+`src/archive/store/region_cleaner_cost_tests.rs` unless named otherwise;
+each names the mutation (`DENDRO_REGION_MUTATION`) that turns it red.
+
+- **Cleaning many caller names read quadratically.** The fit check and
+  step 4 each read the framing and meta of every record holding a name's
+  runs, for that name alone. A cleaning groups thousands of names into
+  one commit, so the next cleaning of that region read the same record
+  twice per name. With 2,000 names of 60 characters and one 20-byte row
+  each, in 4 MiB regions, one `prune_wal` that ran a cleaning read
+  872,296,000 bytes (4,000 names: 3,488,592,000). The review's trial
+  fix, a cache of the last 8 decoded records, misses every time when the
+  names' rows lie in more than 8 records visited name by name, so it
+  was not taken. Now `walk_caller_rows` (`regions/clean.rs`) walks, in
+  file order, the records of many names' runs, each once, and hands each
+  row's place to its name. The fit check walks the records of all the
+  victim's names once, keeping a size per name; step 4 takes the names
+  in batches whose sizes sum to at most the carry limit (one name alone
+  when larger) and walks the records of each batch once. What it holds
+  besides the group is the runs of the names (copied from the catalog),
+  one record's meta and decoded operations at a time, and the places of
+  one batch's rows, which the batch's sizes count at 24 bytes and the
+  row's length each, so at most the carry limit; all of it is dropped
+  when the cleaning returns. Figures (bytes read by the commit that runs
+  the cleaning), before under `CallerRowsReadPerName` and after: 2,000
+  names in one record, 808,296,000 and 444,128; 500 names each with a
+  row in each of 20 records, 1,011,320,000 and 2,062,560; the public
+  calls only (each row its own commit, then cleaned twice),
+  872,296,000 and 476,128 at each cleaning after the first. Steps 2 and
+  3's streams and step 4's documents do not read record meta: their
+  rows' and bodies' places are in the catalog. 2,000 streams in one
+  record and 2,000 document revisions, cleaned three times, read 46,000
+  bytes a cleaning, the rows and bodies exactly.
+- **A refused victim is held until the head region changes.** The third
+  round held it until both its live count and the head region changed.
+  A victim is at most half live, so what makes its carry too large is
+  mostly rows in other regions; when retention removes those, the
+  victim's own count does not change, and it was never tried again on
+  that handle. With stream `big` holding 5 MiB in earlier regions and
+  one row in the victim, the victim stayed in use through four region
+  changes after `big`'s old rows were retired (the review saw twelve). A retry for each head region
+  costs at most one cleaning's reads for each region's worth of writes.
+  `a_refused_victim_is_tried_again_when_the_head_changes`, red under
+  `RefusedHeldUntilCountChanges` (the old rule); `RefusedRetriedOnCount`
+  keeps its meaning (a count change alone allows a retry) and its test.
+- **Mutations no test caught**, now each with a test:
+  `ChangeGrowthNotCounted` (the growth a carry's region change needs
+  fails and is not counted: ten 10-byte commits after it read 7,864,320
+  bytes; now 0), `GrowthFailedNeverReset` (a failed growth pauses
+  cleaning after every later failed pass, seen with a later failure of a
+  `Blobs` write, which keeps the head region), `FitCheckSkipsNames`
+  (the other items of a victim are moved before its name is refused:
+  3,360 bytes cleaned where 0 should be), `MoveChunkIgnoresBytes` (in
+  16 MiB regions, a victim's 6 MiB of blobs read in one call before the
+  first write of step 3), and the three places a cleaning checks that no
+  change is owed: before a `MoveBlobs` (`MoveIgnoresOwed`, a second
+  region left), before step 5 (`PartsIgnoreOwed`, the cleaning counts as
+  complete though its `MoveBlobs` marker failed) and between the single
+  retries of a refused group (`RetriesIgnoreOwed`). `ColdGrowthNotCounted`
+  and `FitCheckSkipsStreams` were caught by existing tests.
+  `NoCarrySlack` has no test: `carry_len` counts each row's meta
+  exactly (24 or 32 bytes) and 64 bytes an operation against about 25
+  and the name, so a group's estimate exceeds its encoded operations by
+  some 30 bytes an operation, and a group the slack would have saved is
+  refused with nothing written and committed one operation at a time.
+  The review found that the `cancel_punches` calls in `change_at` and
+  `open_cold`, each removed alone, changed nothing a test sees, since
+  `free_positions` cancels too; they stay, as a guard for a position
+  freed another way.
+
+Spec text: §R7.4's refusal paragraph (what a refusal leaves: the
+victim's other items are still moved, by the same step and the later
+ones to step 4, and step 5 is not done; the retry rule; each record read
+once), §R7.4's figure of two regions a pass (which failures end a pass;
+a failure in the frees of a region change inside it does not, unless it
+leaves the head region; the position held can be for a head region's
+header), §R7.7's `regions_uncleanable`; in `src/archive/types.rs`, the
+rustdoc of `Layout`, which said the region writer does not clean, and of
+`regions_uncleanable`.
+
 ## Step 6: copies, conversion and the publisher
 
 **What was built.** Plan step 6, from main with the writer's parts
