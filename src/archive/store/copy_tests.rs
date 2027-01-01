@@ -812,6 +812,68 @@ fn copy_sources_into_restarts_on_evicted() {
     assert_eq!(copied(&contents(&out)), copied(&now));
 }
 
+/// §R9 and §R7.4: copies from a file whose writer cleans while the copy
+/// reads. After the copy's first blob read the writer turns its cleaner
+/// on and changes region three times; each region of `old_regions` is a
+/// candidate, so the passes move their segments to a cold region and the
+/// changes free and reuse their positions. The copy reads what it needs
+/// or meets `Evicted` and starts again; either way it holds the writer's
+/// contents as of its last run.
+///
+/// Red under `HeadsWaitForOpen`.
+#[test]
+fn copies_while_the_sources_writer_cleans_hold_its_contents() {
+    for dense in [false, true] {
+        let (d, path) = tmp();
+        let (db, id) = old_regions(&path, 3);
+        let src = Archive::open(&path).unwrap();
+        let w = std::rc::Rc::new(std::cell::RefCell::new(db));
+        let w2 = w.clone();
+        let _h = hook(move |attempt, n, _| {
+            if (attempt, n) == (0, 1) {
+                let mut db = w2.borrow_mut();
+                with_writer(&db, |w| w.set_cleaning_here(true));
+                for k in 0..3 {
+                    with_writer(&db, |w| w.force_region_change());
+                    db.insert_wal_rows(id, &[wal("cpu", 300 + k)]).unwrap();
+                }
+            }
+        });
+        let got = if dense {
+            let a = d.path().join("a.dendro");
+            src.snapshot_into(&a).unwrap();
+            contents(&Archive::open(&a).unwrap())
+        } else {
+            let dst = d.path().join("dst.dendro");
+            let mut out = ArchiveMut::create_with_layout(&dst, regions()).unwrap();
+            out.transaction(|tx| {
+                crate::rewrite::copy_sources_into(
+                    &src,
+                    tx,
+                    &crate::rewrite::CopySpec::everything(),
+                    &Never,
+                )
+            })
+            .unwrap();
+            copied(&contents(&out))
+        };
+        let restarts = take_restarts();
+        let st = w.borrow_mut().space_stats().unwrap().regions.unwrap();
+        assert!(
+            st.cleanings >= 3,
+            "the writer cleaned during the copy: {st:?}"
+        );
+        let head = with_writer(&w.borrow(), |w| w.head_region()).0;
+        assert!(head < 3, "a cleaned region's position was reused: {head}");
+        // The copy's second read met a region freed and reused (seen: six
+        // cleanings, one restart, for each kind of copy).
+        assert_eq!(restarts, 1, "dense {dense}: {st:?}");
+        let now = contents(&Archive::open(&path).unwrap());
+        let now = if dense { now } else { copied(&now) };
+        assert_eq!(got, now);
+    }
+}
+
 /// Seals nothing, and on its first call, which comes while the copy
 /// stages the first source's live rows, frees and reuses the region that
 /// holds the second source's segment.
