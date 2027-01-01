@@ -856,6 +856,10 @@ fn copy_sources_into_that_meets_evicted_after_staging_drops_what_it_staged() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("src.dendro");
     let mut db = ArchiveMut::create_with_layout(&path, regions()).unwrap();
+    // Region 0 holds the segment the encoder frees: with the cleaner on, a
+    // pass at the region change below moved it to the head (seen), and the
+    // free then evicted nothing.
+    with_writer(&db, |w| w.set_cleaning_here(false));
     let first = db.insert_source(&meta(0)).unwrap();
     let id = db.insert_source(&meta(1)).unwrap();
     let m = SegmentMeta {
@@ -866,6 +870,8 @@ fn copy_sources_into_that_meets_evicted_after_staging_drops_what_it_staged() {
     db.insert_segment(id, "o", 0, &m, b"segment").unwrap();
     with_writer(&db, |w| w.force_region_change());
     db.insert_wal_rows(first, &[wal("cpu", 100)]).unwrap();
+    // Nothing moved the segment out of region 0, which the encoder frees.
+    assert_eq!(db.space_stats().unwrap().regions.unwrap().cleanings, 0);
     let src = Archive::open(&path).unwrap();
     take_restarts();
     let enc = FreesOnce {
