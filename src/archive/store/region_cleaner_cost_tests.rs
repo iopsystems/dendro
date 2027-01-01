@@ -535,3 +535,191 @@ fn a_change_a_cleaning_could_not_start_is_not_owed() {
     t.faults.set_fail_resize(false);
     t.live_checks();
 }
+
+/// `commits` commits of one `CallerRows` operation for each of `names`
+/// names of 60 characters, each with one row of `len` bytes at the
+/// commit's index: the rows of many names in each record.
+fn names_in_records(t: &T, names: u32, commits: i64, len: usize) {
+    for c in 0..commits {
+        let ops: Vec<Op<Vec<u8>>> = (0..names)
+            .map(|k| Op::CallerRows {
+                source_id: t.src,
+                name: format!("{k:0>60}"),
+                rows: vec![(c, vec![1; len])],
+            })
+            .collect();
+        t.w(|w| w.commit(&ops)).unwrap();
+    }
+}
+
+/// §R7.4 step 4: a victim holding the rows of 2,000 caller names in one
+/// record. The fit check and the carries read that record's meta once
+/// each for all the names, not once for each name.
+///
+/// Red under `CallerRowsReadPerName`.
+#[test]
+fn many_names_in_one_record_read_it_once_per_step() {
+    let _h = hooks();
+    let (_fs, mut t) = tsim(false);
+    names_in_records(&t, 2000, 1, 20);
+    t.rows("x", 1..=40, 64 << 10);
+    t.change();
+    t.rows("x", 50..=90, 64 << 10);
+    t.w(|w| w.set_cleaning_here(true));
+    let c0 = t.stats().cleanings;
+    let r0 = read();
+    t.retire("x", 40);
+    let got = read() - r0;
+    assert_eq!(t.stats().cleanings - c0, 1);
+    // The record's meta is about 200 KB: 444,128 bytes read, where reading
+    // it for each name read 808,296,000.
+    assert!(got < 1 << 20, "read {got} bytes");
+    t.rows("y", [1], 10);
+    t.live_checks();
+    verified(&t.path);
+}
+
+/// §R7.4 step 4: 500 caller names, each with a row in each of 20
+/// records, more records than any small cache of decoded records would
+/// keep. Each record's meta is read once by the fit check and once by
+/// the carries.
+///
+/// Red under `CallerRowsReadPerName`.
+#[test]
+fn many_names_over_many_records_read_each_once_per_step() {
+    let _h = hooks();
+    let (_fs, mut t) = tsim(false);
+    names_in_records(&t, 500, 20, 4);
+    t.rows("x", 1..=30, 64 << 10);
+    t.change();
+    t.rows("x", 50..=90, 64 << 10);
+    t.w(|w| w.set_cleaning_here(true));
+    let c0 = t.stats().cleanings;
+    let r0 = read();
+    t.retire("x", 40);
+    let got = read() - r0;
+    assert_eq!(t.stats().cleanings - c0, 1);
+    // The records' meta is about 1 MB: 2,062,560 bytes read, where reading
+    // them for each name read 1,011,320,000.
+    assert!(got < 4 << 20, "read {got} bytes");
+    t.rows("y", [1], 10);
+    t.live_checks();
+    verified(&t.path);
+}
+
+/// §R7.4 step 4, through the public calls only: 2,000 caller names, each
+/// row its own commit, cleaned once (which carries them together into a
+/// few records) and then again, at each of three `prune_wal` calls.
+///
+/// Red under `CallerRowsReadPerName`.
+#[test]
+fn names_carried_together_are_cleaned_again_reading_each_record_once() {
+    let _h = hooks();
+    let (_fs, mut t) = tsim(false);
+    for k in 0..2000 {
+        caller_row(&mut t, &format!("{k:0>60}"), 1, 20);
+    }
+    t.rows("x", 1..=36, 64 << 10);
+    t.change();
+    t.w(|w| w.set_cleaning_here(true));
+    let id = t.id;
+    for z in 0..3 {
+        let c0 = t.stats().cleanings;
+        let r0 = read();
+        t.db().prune_wal(id, "x", 1_000 * z + 50).unwrap();
+        let got = read() - r0;
+        assert_eq!(t.stats().cleanings - c0, 1);
+        // 700,000 bytes, then 476,128 at each later cleaning, where reading
+        // the records for each name read 872,296,000.
+        assert!(got < 1 << 20, "prune {z}: read {got} bytes");
+        t.rows("x", 1_000 * z + 100..1_000 * z + 145, 64 << 10);
+        t.change();
+    }
+    t.live_checks();
+    verified(&t.path);
+}
+
+/// §R7.4 steps 2 and 4: 2,000 streams whose rows one commit wrote, and
+/// 2,000 document revisions, cleaned once (which carries the documents
+/// together into a few records) and then again. A stream's carry and a
+/// document's read only their rows and body, whose places the catalog
+/// holds, and no record's meta.
+#[test]
+fn many_streams_and_documents_in_one_record_read_only_their_bytes() {
+    let _h = hooks();
+    let (_fs, mut t) = tsim(false);
+    let id = t.id;
+    let rows: Vec<WalRow> = (0..2000)
+        .map(|k| WalRow {
+            stream: format!("{k:0>60}"),
+            ts: 1,
+            wall_offset: 0,
+            row: vec![1; 20],
+        })
+        .collect();
+    t.db().insert_wal_rows(id, &rows).unwrap();
+    for k in 0..2000 {
+        t.db()
+            .put_document(KIND, &format!("{k:0>60}"), "s", "\"b\"")
+            .unwrap();
+    }
+    t.rows("x", 1..=36, 64 << 10);
+    t.change();
+    t.w(|w| w.set_cleaning_here(true));
+    for z in 0..3 {
+        let c0 = t.stats().cleanings;
+        let r0 = read();
+        t.retire("x", 1_000 * z + 50);
+        let got = read() - r0;
+        assert_eq!(t.stats().cleanings - c0, 1);
+        // 2,000 rows of 20 bytes and 2,000 bodies of 3: 46,000 bytes.
+        assert!(got < 64 << 10, "cleaning {z}: read {got} bytes");
+        t.rows("x", 1_000 * z + 100..1_000 * z + 145, 64 << 10);
+        t.change();
+    }
+    t.live_checks();
+    verified(&t.path);
+}
+
+/// §R7.4: a victim refused because a carry does not fit, where the rows
+/// that make it too large lie in other regions. Stream `big` has 5 MiB of
+/// rows in earlier regions and one small row in the victim, so its carry
+/// does not fit an empty region. Retention then removes those rows: the
+/// victim's own live count does not change, and its carry is now one
+/// row. After the head region changes it is chosen again and cleaned, and
+/// freed at a later change.
+///
+/// Red under `RefusedHeldUntilCountChanges`.
+#[test]
+fn a_refused_victim_is_tried_again_when_the_head_changes() {
+    let _h = hooks();
+    let (_fs, mut t) = tsim(false);
+    t.rows("big", 1..=80, 64 << 10);
+    t.change();
+    t.rows("big", [1000], 100);
+    t.rows("x", 1..=45, 64 << 10);
+    let (_, victim) = t.head();
+    t.change();
+    t.w(|w| w.set_cleaning_here(true));
+    t.retire("x", i64::MAX);
+    assert_eq!(t.stats().regions_uncleanable, 1, "{:?}", t.stats());
+    let live = t.w(|w| w.region_live().of_seq(victim));
+    t.retire("big", 79);
+    assert_eq!(
+        t.w(|w| w.region_live().of_seq(victim)),
+        live,
+        "the victim's live count is the same"
+    );
+    let c0 = t.stats().cleanings;
+    for k in 0..4 {
+        t.change();
+        t.rows("y", k * 100..k * 100 + 20, 100);
+        t.retire("y", k * 100 + 19);
+    }
+    assert!(t.stats().cleanings > c0, "{:?}", t.stats());
+    assert!(!t.seq_in_use(victim), "the victim is freed");
+    assert_eq!(t.stats().regions_uncleanable, 0, "{:?}", t.stats());
+    t.rows("y", [100_000], 10);
+    t.live_checks();
+    verified(&t.path);
+}

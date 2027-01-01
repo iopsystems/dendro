@@ -128,6 +128,12 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    /// The live bytes of region `seq`, for tests.
+    #[cfg(test)]
+    pub(crate) fn of_seq(&self, seq: u64) -> u64 {
+        self.by_seq.get(&seq).copied().unwrap_or(0)
+    }
+
     /// Count exactly the part records `parts` (log address to length) as
     /// live, in place of those counted before.
     pub(crate) fn set_parts(&mut self, parts: BTreeMap<u64, u64>) {
@@ -673,6 +679,9 @@ pub(crate) enum Mutation {
     /// A victim whose cleaning was refused is chosen again once its live
     /// count changes, under the same head region.
     RefusedRetriedOnCount,
+    /// A victim whose cleaning was refused is not chosen again until its
+    /// live count has changed as well as the head region.
+    RefusedHeldUntilCountChanges,
     /// A step of a cleaning reads every operation of it before its first
     /// commit.
     GroupsBuiltFirst,
@@ -692,6 +701,9 @@ pub(crate) enum Mutation {
     FinalFreesAreCallers,
     /// A dense copy's writer cleans.
     CopiesClean,
+    /// A cleaning reads the records of each caller name's runs for that
+    /// name alone, once to check it fits and once to carry it.
+    CallerRowsReadPerName,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -764,6 +776,7 @@ impl Mutation {
             Mutation::RefusedGroupSkipsRest,
             Mutation::FitCheckedWhileReading,
             Mutation::RefusedRetriedOnCount,
+            Mutation::RefusedHeldUntilCountChanges,
             Mutation::GroupsBuiltFirst,
             Mutation::GrowthFailureNoPause,
             Mutation::CleanPausedForGood,
@@ -771,6 +784,7 @@ impl Mutation {
             Mutation::StopLeavesChangeOwed,
             Mutation::FinalFreesAreCallers,
             Mutation::CopiesClean,
+            Mutation::CallerRowsReadPerName,
         ];
         let Ok(name) = std::env::var("DENDRO_REGION_MUTATION") else {
             return Mutation::None;
@@ -1090,6 +1104,7 @@ enum Mutation {
     RefusedGroupSkipsRest,
     FitCheckedWhileReading,
     RefusedRetriedOnCount,
+    RefusedHeldUntilCountChanges,
     GroupsBuiltFirst,
     GrowthFailureNoPause,
     CleanPausedForGood,
@@ -1097,6 +1112,7 @@ enum Mutation {
     StopLeavesChangeOwed,
     FinalFreesAreCallers,
     CopiesClean,
+    CallerRowsReadPerName,
 }
 
 /// A test's change to a file before a writer open reads its tail again.

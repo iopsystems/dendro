@@ -10,23 +10,29 @@
 //! writes or syncs fails, or before its next call when a write after an
 //! earlier call's synced commit failed and left a change owed; the pass
 //! ends with it. A call that is refused (what it would write does not
-//! fit, or what it reads does not match its CRC) leaves the victim
-//! uncleaned for the rest of the pass, and for later passes until both
-//! its live-byte count and the head region have changed; a read that
-//! fails leaves it until the head region changes. The pass goes on with
-//! the next candidate.
+//! fit, or what it reads does not match its CRC), or a read that fails,
+//! leaves the victim uncleaned for the rest of the pass and for later
+//! passes until the head region changes. The pass goes on with the next
+//! candidate.
 //!
 //! A cleaning holds in memory at most one commit's group of operations
 //! ([`LogWriter::carry_limit`], at most 4 MiB or half a region) and the
 //! one operation being read, which is at most an empty region's room, or,
 //! in step 3, at most 4 MiB or half a region of blobs, or one blob alone
-//! when larger.
+//! when larger. In step 4 it also holds the places of one batch of caller
+//! names' rows, at most a carry limit's worth by their sizes, and one
+//! record's meta at a time: the records that hold a batch's rows are each
+//! read once for the batch, and once for the whole victim when its
+//! carries' sizes are checked. All of it is dropped when the cleaning
+//! returns, on every path.
 
 #![cfg_attr(not(all(test, feature = "write")), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::clean::row_need;
 use super::{trace, LogWriter, Mutation, Pending, Regions, Role, HEADER_BLOCK, MARKER_LEN};
+use crate::archive::v6::codec::Ref;
 use crate::archive::v6::io::ReadAt;
 use crate::archive::v6::ops::{CarryRowOp, Op, MOVE_DATA, MOVE_INDEX};
 use crate::archive::v6::region::{seq_of, Mapped};
@@ -163,7 +169,7 @@ pub(crate) struct CleanState {
     cleaned: BTreeSet<u64>,
     /// The regions whose cleaning a call refused, by `seq`, with their
     /// live-byte count and the head region's `seq` then: not chosen again
-    /// until both have changed.
+    /// until the head region changes.
     refused: BTreeMap<u64, (u64, u64)>,
     /// The regions whose cleaning met a read that failed, by `seq`, with
     /// the head region's `seq` then: not chosen again until the head region
@@ -309,12 +315,14 @@ impl Regions {
     }
 
     /// Whether region `seq`, with `live` live bytes, is left because a
-    /// call refused its cleaning: until both its live-byte count and the
-    /// head region have changed. A refusal can come after large reads (a
-    /// row that does not match its CRC, after the rows before it), and a
-    /// count that changes at every commit would repeat them at every
-    /// commit; a refusal that more bytes are needed for can end once
-    /// retention removes some.
+    /// call refused its cleaning: until the head region changes. What
+    /// makes a carry too large is mostly rows in other regions, since a
+    /// victim is at most half live, and those can go with the victim's
+    /// own count unchanged; and a refusal can come after large reads (a
+    /// row that does not match its CRC, after the rows before it), so a
+    /// retry at each commit would repeat them. A retry per head region
+    /// costs at most one cleaning's reads for each region's worth of
+    /// writes.
     fn refused_now(&self, seq: u64, live: u64) -> bool {
         if self.mutated(Mutation::RefusedRetriedEveryPass)
             || self.mutated(Mutation::RefusedChosenAgain)
@@ -322,9 +330,11 @@ impl Regions {
             return false;
         }
         self.clean.refused.get(&seq).is_some_and(|&(count, head)| {
-            count == live
-                || (head == self.head_in_use().seq
-                    && !self.mutated(Mutation::RefusedRetriedOnCount))
+            if self.mutated(Mutation::RefusedHeldUntilCountChanges) && count == live {
+                return true;
+            }
+            head == self.head_in_use().seq
+                && !(self.mutated(Mutation::RefusedRetriedOnCount) && count != live)
         })
     }
 
@@ -668,9 +678,15 @@ impl LogWriter {
         // the framing and meta of its runs; no row is read.
         self.rg_mut().clean.step = "check";
         self.refuse_restated_twice(v).map_err(Stop::Refused)?;
-        if !self.rg().mutated(Mutation::FitCheckedWhileReading) {
-            self.check_carries_fit(v).map_err(|e| self.read_stop(e))?;
-        }
+        let names = self.caller_names_in(v);
+        let needs = if self.rg().mutated(Mutation::FitCheckedWhileReading) {
+            None
+        } else {
+            Some(
+                self.check_carries_fit(v, &names)
+                    .map_err(|e| self.read_stop(e))?,
+            )
+        };
         let mut first_stop = None;
         let mut group = Group::default();
         // Step 2: its live WAL rows, one operation read at a time, grouped
@@ -739,7 +755,6 @@ impl LogWriter {
         // left, the others are still moved, and the victim is left
         // uncleaned after them.
         self.rg_mut().clean.step = "caller rows";
-        let names = self.caller_names_in(v);
         if self.rg().mutated(Mutation::GroupsBuiltFirst) {
             let ops: Vec<_> = names
                 .iter()
@@ -749,10 +764,7 @@ impl LogWriter {
                 self.carry_one(op, &mut group, &mut first_stop)?;
             }
         } else {
-            for (s, name, t) in names {
-                let op = self.caller_rows_op(s, &name, t);
-                self.carry_one(op, &mut group, &mut first_stop)?;
-            }
+            self.carry_names(names, needs, &mut group, &mut first_stop)?;
         }
         self.carry_flush(&mut group, &mut first_stop)?;
         self.rg_mut().clean.step = "documents";
@@ -954,13 +966,97 @@ impl LogWriter {
 
     /// Refuse, before a row is read, a victim holding rows of a stream or
     /// name whose carry does not fit an empty region (§R6.2). A name's
-    /// size comes from the framing and meta of its runs.
-    fn check_carries_fit(&self, v: u64) -> Result<()> {
+    /// size comes from the framing and meta of its runs, each record read
+    /// once for all the names (`names`, [`Self::caller_names_in`]); the
+    /// sizes are returned, in the order of `names`, for step 4's batches.
+    fn check_carries_fit(&self, v: u64, names: &[(u32, String, i64)]) -> Result<Vec<u64>> {
         for (s, st, through) in self.streams_in(v) {
             self.check_commit_room(self.stream_need(s, st, through))?;
         }
-        for (s, name, through) in self.caller_names_in(v) {
-            self.check_commit_room(self.caller_rows_need(s, &name, through)?)?;
+        let needs = if self.rg().mutated(Mutation::CallerRowsReadPerName) {
+            let mut needs = Vec::with_capacity(names.len());
+            for (s, name, through) in names {
+                needs.push(self.caller_rows_need(*s, name, *through)?);
+            }
+            needs
+        } else {
+            let mut needs = vec![0u64; names.len()];
+            let errors = self.walk_caller_rows(names, |i, _, at| needs[i] += row_need(&at))?;
+            if let Some(e) = errors.into_iter().flatten().next() {
+                return Err(e);
+            }
+            needs
+        };
+        for &n in &needs {
+            self.check_commit_room(n)?;
+        }
+        Ok(needs)
+    }
+
+    /// Step 4's caller rows: a `CarryCallerRows` for each of `names`,
+    /// grouped into commits as step 2's are. The names are taken in
+    /// batches whose sizes (`needs`, from [`Self::check_carries_fit`]) sum
+    /// to at most [`Self::carry_limit`], or one name alone when larger,
+    /// and the records of a batch's runs are read once for the batch
+    /// ([`LogWriter::walk_caller_rows`]). What a batch holds besides the
+    /// group is the place of each of its rows, 24 bytes or so a row, which
+    /// its sizes count at 24 bytes and the row's length: at most the
+    /// carry limit, or one name's carry, which fits an empty region.
+    fn carry_names(
+        &mut self,
+        names: Vec<(u32, String, i64)>,
+        needs: Option<Vec<u64>>,
+        group: &mut Group,
+        first: &mut Option<Stop>,
+    ) -> std::result::Result<(), Stop> {
+        if self.rg().mutated(Mutation::CallerRowsReadPerName) {
+            for (s, name, t) in names {
+                let op = self.caller_rows_op(s, &name, t);
+                self.carry_one(op, group, first)?;
+            }
+            return Ok(());
+        }
+        let needs = match needs {
+            Some(n) => n,
+            None => {
+                // The fit is checked while reading (a mutation): the sizes
+                // are found the same way, a failure left to the carry.
+                let mut needs = vec![0u64; names.len()];
+                let walked = self.walk_caller_rows(&names, |i, _, at| needs[i] += row_need(&at));
+                if let Err(e) = walked {
+                    first.get_or_insert(self.read_stop(e));
+                    return Ok(());
+                }
+                needs
+            }
+        };
+        let limit = self.carry_limit();
+        let mut rest = names.into_iter().zip(needs).peekable();
+        while rest.peek().is_some() {
+            let mut batch = Vec::new();
+            let mut bytes = 0u64;
+            while let Some((_, n)) = rest.peek() {
+                if !batch.is_empty() && bytes.saturating_add(*n) > limit {
+                    break;
+                }
+                bytes = bytes.saturating_add(*n);
+                batch.push(rest.next().expect("peeked").0);
+            }
+            let mut refs: Vec<Vec<(i64, Ref)>> = batch.iter().map(|_| Vec::new()).collect();
+            let errors = match self.walk_caller_rows(&batch, |i, ts, at| refs[i].push((ts, at))) {
+                Ok(errors) => errors,
+                Err(e) => {
+                    first.get_or_insert(self.read_stop(e));
+                    continue;
+                }
+            };
+            for (((s, name, t), refs), error) in batch.into_iter().zip(refs).zip(errors) {
+                let op = match error {
+                    Some(e) => Err(e),
+                    None => self.caller_rows_op_at(s, &name, t, refs),
+                };
+                self.carry_one(op, group, first)?;
+            }
         }
         Ok(())
     }

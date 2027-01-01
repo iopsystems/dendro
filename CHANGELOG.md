@@ -161,16 +161,21 @@ prerelease, but does not publish to crates.io.
   segment blobs, caller rows, document bodies and `Index` parts in the
   head and a cold region. A cleaned region is freed once no `Index` in the
   head region's log names it, usually at the next region change. A
-  failed write or sync ends the pass, and so does a failed write after
-  one of a cleaning's commits (its sync marker), before the cleaning's
-  next call; one pass consumes at most two regions or positions. A
-  cleaning that is refused (rows of one stream or name that do not fit
-  one commit, checked for every stream and name before any row is read;
-  a document revision that cannot be restated; a row, body or blob that
-  does not match its CRC) leaves in the region the items that no earlier
-  step of that cleaning moved, and later passes do not choose it again
-  until both its live bytes and the head region change; after a read
-  that fails, until the next region change. A cleaning's failures are
+  failed write or sync of a cleaning ends the pass, and so does a failed
+  write after one of a cleaning's commits (its sync marker), before the
+  cleaning's next call; a failure in the frees a region change makes
+  inside the pass does not, unless it leaves the head region. One pass
+  consumes at most two regions or positions. A cleaning that is refused
+  (rows of one stream or name that do not fit one commit, checked for
+  every stream and name before any row is read; a document revision that
+  cannot be restated; a row, body or blob that does not match its CRC)
+  still moves the victim's other items, in the same step and the later
+  ones, and leaves in the region the items refused and its parts; later
+  passes do not choose it again until the next region change, and the
+  same holds after a read that fails. A cleaning reads the framing and
+  meta of a record holding many caller names' rows once to check their
+  carries fit and once for each batch of names it carries, not once for
+  each name. A cleaning's failures are
   counted apart from the caller's and never stop the writer; no pass
   runs while they pass the cap's limit within an hour, after a failed
   pass on a full volume or one that met a failed growth of the file

@@ -559,11 +559,11 @@ pub struct RegionSpaceStats {
     /// no live byte, and not yet freed (§R7.2 keeps them, usually until the
     /// next region change). `in_use_bytes` counts them whole.
     pub regions_waiting: u64,
-    /// Closed regions whose cleaning was refused at their present live-byte
-    /// count (rows or a document that do not fit one commit, a body that
-    /// cannot be restated, or damage), not chosen again until the count
-    /// changes, and those where a read of a cleaning failed, not chosen
-    /// again until the head region changes. Outside §R7.5's bound.
+    /// Closed regions whose cleaning was refused (rows that do not fit one
+    /// commit, a document body that cannot be restated, or damage), or
+    /// where a read of a cleaning failed, under the present head region:
+    /// not chosen again until the head region changes. Outside §R7.5's
+    /// bound.
     pub regions_uncleanable: u64,
     /// Closed regions holding a stream's `rows_from` record, or its `carry`
     /// record with no live row in it, which cleaning does not restate
@@ -740,9 +740,14 @@ pub struct CopiedDocuments {
 /// later build until the regions layout becomes the only one; the option
 /// is then removed. The default is [`Layout::Linear`]. A region writer
 /// moves the oldest segments and the largest metadata of an `Index` that
-/// would be large into `Index` parts, in cold regions of their own. It
-/// does not clean, and while it runs it frees only the cold regions that
-/// nothing names, not a head region whose live count falls to zero. An
+/// would be large into `Index` parts, in cold regions of their own. After
+/// a commit's sync, while the regions in use hold more than 1.2 times the
+/// live bytes, it cleans: it restates elsewhere the live items of the
+/// closed region with the fewest live bytes, and then of the next. While
+/// it runs it frees a head or cold region once nothing in it is live and
+/// no `Index` it still depends on names it, usually at the next region
+/// change. The writer of `snapshot_into`, `serialize` or a conversion
+/// does not clean. An
 /// `Index` larger than an empty region once what can move is in parts is
 /// refused, and the writer then takes no further commit.
 /// A writer opened with one layout refuses a file of the other with

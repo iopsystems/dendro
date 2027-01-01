@@ -1685,24 +1685,34 @@ To clean a victim:
 A call that is refused, because what it would write does not fit or
 because what it reads does not match its CRC, leaves the victim
 uncleaned for the rest of the pass, and the pass goes on with the next
-candidate. A refusal writes nothing of its own call, but can come after
-earlier steps of the same cleaning committed: the victim keeps what
-those did not move, and does not wait by the first item of *waits*. The
-refusals are: a stream's carry (step 2) or a name's `CarryCallerRows`
-(step 4) that does not fit an empty region; a document revision that is
-not the first with its uuid (no `CarryDocument` can restate its body),
-refused before any step; and a row, caller row, body or blob that does
-not match its CRC (`Corrupt`), so that damage is never restated under a
-fresh CRC. Later passes do not choose a refused victim again until both
-its live-byte count and the base head region have changed: its cleaning
-would be refused again, and a pass would repeat the same reads, at every
-commit that changes its count if the count alone were the test. The
-count must change since retention, say, may remove the rows that did not
-fit or the item that does not match its CRC. Such a region is outside
-the bound of §R7.5. Whether each stream's and name's carry fits is
-checked before the victim's first row is read (step 2), so a stream or
-name with many regions of live rows costs no row reads at a pass that
-meets it; a name's check reads the framing and meta of its runs.
+candidate. A refusal writes nothing of its own call, and the victim's
+other items are still moved, by the other calls of the same step and by
+the later steps up to step 4, as those of earlier calls may already be.
+Step 5 is not done. The victim keeps the items refused and its parts,
+and does not wait by the first item of *waits*. The refusals are: a
+stream's carry (step 2) or a name's `CarryCallerRows` (step 4) that does
+not fit an empty region; a document revision that is not the first with
+its uuid (no `CarryDocument` can restate its body); and a row, caller
+row, body or blob that does not match its CRC (`Corrupt`), so that damage
+is never restated under a fresh CRC. The first two are checked for every
+stream, name and revision of the victim before any step, and refuse it
+with nothing written; the last is met as each item is read. Later passes
+do not choose a refused victim again until the base head region changes:
+while nothing changes its cleaning would be refused again, and a
+refusal can come after large reads (a row that does not match its CRC,
+after the rows before it), which a pass at every commit would repeat.
+The victim's own live-byte count is not part of the test. A victim is
+at most half live, so what makes a carry too large is mostly rows in
+other regions, and retention can remove those, or the item that does
+not match its CRC, with the victim's count unchanged. A retry for each
+head region costs at most one cleaning's reads for each region's worth
+of writes. Until then the region is outside the bound of §R7.5. Whether
+each stream's and name's carry fits is checked before the victim's first
+row is read, so a stream or name with many regions of live rows costs no
+row reads at a pass that meets it. A name's check reads the framing and
+meta of the records that hold its runs, each record once for all the
+victim's names, and step 4 reads them again, once for each batch of
+names whose carries together fit a commit.
 
 A read of a cleaning that fails leaves the victim uncleaned in the same
 way, and the pass goes on. Later passes do not choose that victim again
@@ -1772,12 +1782,21 @@ failures are the caller's. No pass starts while the cleaning count holds
 more than max(2, a quarter of the regions in use) within one hour, so
 in an hour cleaning consumes at most that many plus those of the one
 pass that took it past the limit. One pass consumes at most two regions
-or positions: its first failed write or sync ends it (above), and takes
-at most the open cold region or a position held for a cold region's
-header, and the head region, which a failed sync or marker leaves. A
-pass whose failure left a change owed frees nothing; the frees at the
-end of any other pass take at most the head region, when their full
-sync fails. With the cap's own limit, the regions failures consume in
+or positions. What ends it is a failed write or sync of a cleaning's
+own calls (above), or any failure that leaves a change owed, and that
+failure takes at most the open cold region or a position held for a
+header (a cold region's, or a head region's when a carry needs a region
+change), and the head region, which a failed sync or marker leaves. A
+failure in the frees that a region change makes inside the pass (the
+full sync before them, a tombstone, or the full sync after them, §R7.3)
+does not end it: the position being freed is free either way, not
+punched when its tombstone's write or the sync after it failed, and no
+other region is consumed, unless the failed sync leaves the head region
+because that region held bytes written after its last record whose sync
+returned. A change is then owed, and the cleaning stops before its next
+call. A pass whose failure left a change owed frees nothing; the frees
+at the end of any other pass take at most the head region, when their
+full sync fails. With the cap's own limit, the regions failures consume in
 an hour are bounded by the two together. After a pass that ended on a
 failure, on a handle that has met `ENOSPC` or in a pass that met a
 failed growth of the file, whatever its error (a file size limit, say),
@@ -1953,9 +1972,9 @@ their victims, each victim's live-byte count when chosen less its count
 after, for a cleaning that stopped or was refused as well. The writer
 also reports `held_positions` (§R6.3), and the closed regions outside
 the bound of §R7.5 by kind: `regions_waiting` (§R7.4, *waits*),
-`regions_uncleanable` (a refused cleaning, until both the region's
-live-byte count and the base head region have changed, or a read of a
-cleaning that failed under the present base head region), and `regions_with_stream_records` (a region holding a
+`regions_uncleanable` (a refused cleaning, or a read of a cleaning
+that failed, under the present base head region), and
+`regions_with_stream_records` (a region holding a
 stream's `rows_from` record, or its `carry` record with no live row,
 which cleaning does not restate, §R7.4 step 6).
 
