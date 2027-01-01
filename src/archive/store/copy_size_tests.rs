@@ -630,8 +630,9 @@ fn small_rows_beside_a_large_index(path: &Path, live: bool) {
         if live {
             db.insert_wal_rows(id, &[wal("cpu", t, 1000)]).unwrap();
         } else {
+            // Rows share a `ts`, so the copy's order of the halves shows.
             let row = CallerRow {
-                ts: t,
+                ts: t / 100,
                 blob: vec![t as u8; 1000],
             };
             db.insert_caller_rows(id, "events", &[row]).unwrap();
