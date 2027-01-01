@@ -1925,9 +1925,10 @@ the cut, the commit left out, are the two sides of a lost marker. The
 forward read cannot step over that marker itself, since the lost-marker
 rule needs the record after the span, and that record lies at the cut,
 outside the log it reads. A cut log that ends anywhere else is damage
-(`Corrupt`). The cut does not change how a base region read to a
-`prev_end` ends (§R2.4): when the cut lies in another region, the base's
-log ends at the `prev_end` exactly.
+(`Corrupt`). The lost marker is reported as one the forward read steps
+over is (`LostSyncMarker`). A cut that lies in another region than the
+base, or past the `prev_end` the base is read to, does not apply: the
+base's log ends where §R2.4 says.
 
 ### R8.2 Refresh
 
